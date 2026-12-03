@@ -27,5 +27,7 @@ jobs:
     with:
       lfs: true
       test-rust: true
+      test-deny: true
+      test-osv: true
       test-android: true
       android-ndk: 30.0.16248370
