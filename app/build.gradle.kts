@@ -58,6 +58,7 @@ abstract class BundleFonts : DefaultTask() {
 android {
     namespace = "dev.nercone.typefacedroplet"
     compileSdk = 37
+    compileSdkMinor = 1
     ndkVersion = "30.0.16248370"
 
     defaultConfig {
