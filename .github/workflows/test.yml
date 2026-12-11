@@ -37,7 +37,7 @@ jobs:
         app/src/test
       lfs: true
       test-rust: true
-      test-deny: true
+      test-rust-deny: true
       test-osv: true
       test-android: true
       android-ndk: 30.0.16248370
