@@ -3,6 +3,7 @@ name = "typeface-droplet"
 description = "TypeFace Droplet engine: replaces Android system fonts at runtime, without a reboot"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
 publish.workspace = true

@@ -3,6 +3,7 @@ name = "sfnt"
 description = "Reader and table rewriter for OpenType, TrueType and font collection (TTC) files"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
 publish.workspace = true
