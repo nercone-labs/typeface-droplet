@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- The background of the TypeFace Droplet icon (website/public/static/assets/images/projects/labs/typeface-droplet/icon.svg of nercone-dev). -->
-    <color name="ic_launcher_background">#FF0D2640</color>
+    <color name="ic_launcher_background">#FF234B58</color>
 </resources>
