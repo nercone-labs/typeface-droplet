@@ -30,7 +30,8 @@ impl VariationAxis {
     }
 }
 
-/// The font variations table (`fvar`), version 1.
+/// The font variations table (`fvar`), version 1. Axis records are read with the size the
+/// table declares (`axisSize`), so that a later minor version that extends them stays readable.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FVARTable {
     pub major_version: u16,
@@ -60,7 +61,7 @@ impl FVARTable {
         let mut axes = Vec::with_capacity(usize::from(axis_count));
         for index in 0..usize::from(axis_count) {
             let mut record = ByteReader::at(data, axes_offset + index * axis_size)?;
-            let axis = VariationAxis {
+            let mut axis = VariationAxis {
                 tag: record.tag()?,
                 minimum: record.fixed()?,
                 default: record.fixed()?,
@@ -68,8 +69,12 @@ impl FVARTable {
                 flags: record.u16()?,
                 name_id: record.u16()?,
             };
+            // The specification does not say what an axis whose range does not hold its default
+            // means. FreeType, which renders the fonts on Android, pins such an axis to its
+            // default (`TT_Get_MM_Var`), and so does this crate.
             if !(axis.minimum <= axis.default && axis.default <= axis.maximum) {
-                return Err(SFNTError::malformed(format!("fvar axis {} has an invalid range", axis.tag)));
+                axis.minimum = axis.default;
+                axis.maximum = axis.default;
             }
             axes.push(axis);
         }

@@ -2,8 +2,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use fontxml::{Document, Root};
-use mount::{MountTable, SELinuxContext};
+use mount::{MountNamespace, MountTable, SELinuxContext};
 use serde::{Deserialize, Serialize};
+
+use crate::{DropletError, InitNamespace};
 
 /// The font configuration documents of the system that the engine generates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -129,5 +131,30 @@ impl SystemDocument {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    /// Reads every system document as the current mount namespace shows it.
+    pub fn read_all() -> Result<Vec<SystemDocument>, DropletError> {
+        let mut documents = Vec::new();
+        for kind in DocumentKind::ALL {
+            documents.extend(SystemDocument::read(kind).map_err(|error| DropletError::io_at("read", kind.path(), error))?);
+        }
+        Ok(documents)
+    }
+
+    /// Reads the original system documents: what the current mount namespace shows with the
+    /// generated documents removed. When some are mounted, they are removed inside a private
+    /// copy of the namespace, which affects no other process; the engine returns to the current
+    /// namespace afterwards, whether or not the reading succeeded.
+    pub fn originals() -> Result<Vec<SystemDocument>, DropletError> {
+        let table = InitNamespace::mount_table()?;
+        if !DocumentKind::ALL.iter().any(|kind| kind.shows_generated(&table)) {
+            return SystemDocument::read_all();
+        }
+        let current = MountNamespace::current().map_err(|error| DropletError::io("open the current mount namespace", error))?;
+        let originals =
+            MountNamespace::isolate().map_err(DropletError::from).and_then(|_| InitNamespace::detach_generated()).and_then(|_| SystemDocument::read_all());
+        current.enter().map_err(|error| DropletError::io("return to the mount namespace the documents were read for", error))?;
+        originals
     }
 }

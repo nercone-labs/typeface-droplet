@@ -230,3 +230,18 @@ fn rejects_documents_the_framework_cannot_read() {
     assert!(structure("<familyset><family name=\"a\" name=\"b\"/></familyset>"), "duplicate attribute");
     assert!(structure("text<familyset/>"), "text outside the root");
 }
+
+#[test]
+fn axis_values_are_read_as_float_parse_float_reads_them() {
+    // Float.parseFloat ignores the characters up to U+0020 around the number (String.trim).
+    let document = Document::parse("<familyset><family><font>A.ttf<axis tag=\"wght\" stylevalue=\" 400 \"/></font></family></familyset>").unwrap();
+    assert_eq!(document.items[0].element.fonts()[0].axes[0].style_value, " 400 ");
+    assert!(Document::parse("<familyset><family><font>A.ttf<axis tag=\"wght\" stylevalue=\"4 00\"/></font></family></familyset>").is_err());
+}
+
+#[test]
+fn nesting_is_bounded() {
+    let deep = |depth: usize| format!("<familyset>{}{}</familyset>", "<x>".repeat(depth), "</x>".repeat(depth));
+    assert!(Document::parse(deep(100)).is_ok());
+    assert!(matches!(Document::parse(deep(100_000)), Err(FontXMLError::Structure(_))));
+}

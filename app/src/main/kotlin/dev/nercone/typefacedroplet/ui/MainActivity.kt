@@ -93,7 +93,7 @@ object DropletApp {
         BackHandler(enabled = route.page != null) { page = null }
         BackHandler(enabled = route.page == null && destination != Destination.HOME) { navigator.open(Destination.HOME, null) }
 
-        val customize = remember { CustomizeScreen.State() }
+        val customize = rememberSaveable(saver = CustomizeScreen.State.SAVER) { CustomizeScreen.State() }
         val noFilePicker = stringResource(R.string.no_file_picker)
         val importer = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let(model::importFont) }
         val import = {
@@ -111,7 +111,7 @@ object DropletApp {
             destination = destination,
             route = route,
             title = title(route),
-            operation = state.operation?.let { Labels.operation(it) },
+            operation = state.activity?.let { Labels.operation(it) },
             onNavigate = { navigator.open(it, null) },
             onBack = if (route.page != null) ({ page = null }) else null,
             floatingButton = { expanded ->

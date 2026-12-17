@@ -5,7 +5,9 @@ use std::io::Cursor;
 use std::path::PathBuf;
 
 use sfnt::{FontFile, NameTable, Tag};
-use typeface_droplet::{Action, Config, Face, FontEntry, FontInfo, FontSource, FontStore, Log, Matcher, Pattern, Preset, Role, Rule, SourceReader};
+use typeface_droplet::{
+    Action, Config, DurableFile, Face, FontEntry, FontInfo, FontSource, FontStore, Log, Matcher, Pattern, Preset, Role, Rule, SourceReader,
+};
 
 #[test]
 fn patterns_match_like_shell_wildcards() {
@@ -260,5 +262,93 @@ fn store_installs_renamed_fonts_once_and_checks_their_content() {
     assert!(error.to_string().contains("no longer has the content"), "{error}");
     let error = store.install(&FontEntry { index: 1, ..entry }, &mut log).unwrap_err();
     assert!(error.to_string().contains("has no face 1"), "{error}");
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn an_installed_copy_that_no_longer_reads_as_a_font_is_installed_again() {
+    let directory = temporary("reinstall");
+    let font = synthetic_font();
+    let source = directory.join("Sample.ttf");
+    fs::write(&source, &font).unwrap();
+    let id = SourceReader::open(&FontSource::file(&source)).unwrap().sha256().unwrap();
+    let store = FontStore::new(directory.join("store"), None);
+    store.prepare().unwrap();
+    let mut log = Log::new(None);
+    let entry = FontEntry { id, source: FontSource::file(&source), index: 0, rename: None };
+    let installed = store.install(&entry, &mut log).unwrap();
+    fs::write(&installed.path, b"not a font").unwrap();
+    let again = store.install(&entry, &mut log).unwrap();
+    assert_eq!(again.file_name, installed.file_name);
+    assert_eq!(fs::read(&again.path).unwrap(), font);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn tables_of_unknown_major_versions_are_read_as_missing() {
+    // "If the major version is not recognized, the implementation must not read the table ...
+    // The implementation should treat the table as missing." (OpenType, Table Version Numbers)
+    let directory = temporary("versions");
+    let mut font = synthetic_font();
+    let head = font.windows(4).position(|window| window == b"head").unwrap();
+    let offset = u32::from_be_bytes(font[head + 8..head + 12].try_into().unwrap()) as usize;
+    font[offset..offset + 2].copy_from_slice(&2u16.to_be_bytes());
+    let path = directory.join("future.ttf");
+    fs::write(&path, &font).unwrap();
+    let info = FontInfo::inspect(&FontSource::file(&path)).unwrap();
+    assert_eq!(info.faces[0].family.as_deref(), Some("Sample"));
+    assert_eq!(info.faces[0].weight, 700);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn source_ranges_refuse_seeks_past_the_largest_offset() {
+    use std::io::{Seek, SeekFrom};
+    let directory = temporary("seek");
+    let path = directory.join("font.ttf");
+    fs::write(&path, synthetic_font()).unwrap();
+    let mut reader = SourceReader::open(&FontSource { path, offset: 4, length: None }).unwrap();
+    assert!(reader.seek(SeekFrom::Start(u64::MAX)).is_err());
+    assert!(reader.seek(SeekFrom::Current(-1)).is_err(), "before the start of the range");
+    assert_eq!(reader.seek(SeekFrom::End(0)).unwrap(), reader.length());
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn a_durable_file_gets_its_mode_once_it_is_written_whole() {
+    // A temporary file left executable by an interrupted write is reused: it holds the new
+    // content and exactly the mode asked for, whatever the umask, once the write succeeded.
+    use std::os::unix::fs::PermissionsExt;
+    let directory = temporary("durable-mode");
+    let path = directory.join("hook.sh");
+    let leftover = DurableFile::temporary(&path);
+    fs::write(&leftover, b"#!/system/bin/sh\nexit").unwrap();
+    fs::set_permissions(&leftover, fs::Permissions::from_mode(0o755)).unwrap();
+    DurableFile::write(&path, b"#!/system/bin/sh\n", 0o755, |temporary| {
+        assert_eq!(fs::metadata(temporary).unwrap().permissions().mode() & 0o777, 0o755);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"#!/system/bin/sh\n");
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o755);
+    assert!(!leftover.exists());
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn durable_files_replace_their_content_or_keep_the_old_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = temporary("durable");
+    let path = directory.join("state.json");
+    DurableFile::write(&path, b"one", 0o600, |_| Ok(())).unwrap();
+    DurableFile::write(&path, b"two", 0o640, |_| Ok(())).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"two");
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
+    assert!(!DurableFile::temporary(&path).exists(), "the temporary file is renamed");
+    let refused = DurableFile::write(&path, b"three", 0o600, |_| Err(typeface_droplet::DropletError::Refused("no".to_string())));
+    assert!(refused.is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"two", "a write that failed leaves the old content");
+    assert!(!DurableFile::temporary(&path).exists(), "and no temporary file");
+    assert_eq!(DurableFile::temporary(&path), directory.join("state.json.tmp"));
     fs::remove_dir_all(directory).unwrap();
 }

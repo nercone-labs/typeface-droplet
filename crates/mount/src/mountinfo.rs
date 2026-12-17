@@ -1,5 +1,7 @@
+use std::ffi::OsString;
 use std::fs;
 use std::io;
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 /// One line of `/proc/<pid>/mountinfo` (see proc_pid_mountinfo(5)).
@@ -20,31 +22,35 @@ pub struct MountEntry {
 }
 
 impl MountEntry {
-    pub fn parse(line: &str) -> Option<MountEntry> {
-        let mut fields = line.split(' ');
-        let id = fields.next()?.parse().ok()?;
-        let parent_id = fields.next()?.parse().ok()?;
-        let device = fields.next()?.to_string();
+    /// Parses one line. The line is bytes: the kernel escapes only the space, tab, line feed and
+    /// backslash of a path, and leaves every other byte as it is, so a line need not be UTF-8.
+    pub fn parse(line: impl AsRef<[u8]>) -> Option<MountEntry> {
+        let mut fields = line.as_ref().split(|byte| *byte == b' ');
+        let mut text = || -> Option<String> { Some(String::from_utf8_lossy(fields.next()?).into_owned()) };
+        let id = text()?.parse().ok()?;
+        let parent_id = text()?.parse().ok()?;
+        let device = text()?;
         let root = PathBuf::from(MountEntry::unescape(fields.next()?));
         let mount_point = PathBuf::from(MountEntry::unescape(fields.next()?));
-        let options = fields.next()?.to_string();
+        let options = String::from_utf8_lossy(fields.next()?).into_owned();
         let mut propagation = Vec::new();
         loop {
             let field = fields.next()?;
-            if field == "-" {
+            if field == b"-" {
                 break;
             }
-            propagation.push(field.to_string());
+            propagation.push(String::from_utf8_lossy(field).into_owned());
         }
-        let file_system = MountEntry::unescape(fields.next()?);
-        let source = MountEntry::unescape(fields.next()?);
-        let super_options = fields.next().unwrap_or_default().to_string();
+        let file_system = MountEntry::unescape(fields.next()?).to_string_lossy().into_owned();
+        let source = MountEntry::unescape(fields.next()?).to_string_lossy().into_owned();
+        let super_options = fields.next().map(|field| String::from_utf8_lossy(field).into_owned()).unwrap_or_default();
         Some(MountEntry { id, parent_id, device, root, mount_point, options, propagation, file_system, source, super_options })
     }
 
     /// Decodes the octal escapes (`\040` for a space, and so on) the kernel uses in paths.
-    pub fn unescape(field: &str) -> String {
-        let bytes = field.as_bytes();
+    /// Paths are bytes, which need not be UTF-8, so the result is an `OsString`.
+    pub fn unescape(field: impl AsRef<[u8]>) -> OsString {
+        let bytes = field.as_ref();
         let mut output = Vec::with_capacity(bytes.len());
         let mut index = 0;
         while index < bytes.len() {
@@ -59,7 +65,7 @@ impl MountEntry {
             output.push(bytes[index]);
             index += 1;
         }
-        String::from_utf8_lossy(&output).into_owned()
+        OsString::from_vec(output)
     }
 
     pub fn is_shared(&self) -> bool {
@@ -74,17 +80,18 @@ pub struct MountTable {
 }
 
 impl MountTable {
-    pub fn parse(text: &str) -> MountTable {
-        MountTable { entries: text.lines().filter_map(MountEntry::parse).collect() }
+    /// Parses the text of a mountinfo file; lines that do not parse are left out.
+    pub fn parse(text: impl AsRef<[u8]>) -> MountTable {
+        MountTable { entries: text.as_ref().split(|byte| *byte == b'\n').filter_map(MountEntry::parse).collect() }
     }
 
-    /// The mounts of the calling process's mount namespace.
+    /// The mounts of the calling thread's mount namespace.
     pub fn current() -> io::Result<MountTable> {
-        Ok(MountTable::parse(&fs::read_to_string("/proc/self/mountinfo")?))
+        Ok(MountTable::parse(fs::read("/proc/thread-self/mountinfo").or_else(|_| fs::read("/proc/self/mountinfo"))?))
     }
 
     pub fn of_process(pid: u32) -> io::Result<MountTable> {
-        Ok(MountTable::parse(&fs::read_to_string(format!("/proc/{pid}/mountinfo"))?))
+        Ok(MountTable::parse(fs::read(format!("/proc/{pid}/mountinfo"))?))
     }
 
     /// Every mount whose mount point is exactly `path`, bottom first.

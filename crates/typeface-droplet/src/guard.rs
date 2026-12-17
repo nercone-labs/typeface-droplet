@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use android::{FontService, ProcessInfo, ProcessTable, SystemProperty};
 
-use crate::{Daemon, DropletError, FontStore, GuardState, Log, State};
+use crate::{Daemon, DropletError, FontStore, GuardState, InitNamespace, Log, State};
 
 /// Which system_server a guard watches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,8 +93,14 @@ impl Guard {
 
     /// The single system_server process, if exactly one is running.
     pub fn system_server() -> Option<ProcessInfo> {
-        let mut servers = ProcessTable::named(ProcessInfo::SYSTEM_SERVER).ok()?;
-        if servers.len() == 1 { servers.pop() } else { None }
+        Guard::single_server(&ProcessTable::list().ok()?)
+    }
+
+    /// The single system_server among `processes`, if there is exactly one.
+    pub fn single_server(processes: &[ProcessInfo]) -> Option<ProcessInfo> {
+        let mut servers = processes.iter().filter(|process| process.name == ProcessInfo::SYSTEM_SERVER);
+        let server = servers.next()?;
+        if servers.next().is_some() { None } else { Some(server.clone()) }
     }
 
     /// Waits for a single system_server whose process ID is not `previous`.
@@ -118,7 +124,10 @@ impl Guard {
         // the starts are counted by name, not added up.
         let mut zygotes: Vec<(&str, Vec<u32>)> = Guard::ZYGOTES.iter().map(|name| (*name, Vec::new())).collect();
         loop {
-            if let Some(server) = Guard::system_server() {
+            // One scan of `/proc` per look, for system_server and zygote alike: the guard looks
+            // ten times a second while the device boots, when every process counts.
+            let processes = ProcessTable::list().unwrap_or_default();
+            if let Some(server) = Guard::single_server(&processes) {
                 return Ok(server);
             }
             if let Some(reason) = Guard::shutdown_request() {
@@ -129,7 +138,7 @@ impl Guard {
                 });
             }
             for (name, seen) in &mut zygotes {
-                for process in ProcessTable::named(name).unwrap_or_default() {
+                for process in processes.iter().filter(|process| process.name == *name) {
                     if !seen.contains(&process.pid) {
                         seen.push(process.pid);
                     }
@@ -252,7 +261,7 @@ impl Guard {
         let failed = matches!(ending, Ending::Failed(_));
         if let Ending::Failed(reason) = &ending {
             log.error(format!("guard: {reason}; removing the generated documents"));
-            let removed = crate::Engine::detach_documents(log);
+            let removed = InitNamespace::detach_documents(log);
             log.info(format!("guard: removed {removed} generated documents"));
         }
         // The reload runs even when the verdict cannot be recorded: the documents are detached

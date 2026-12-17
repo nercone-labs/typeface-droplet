@@ -28,7 +28,10 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** An operation the user started, shown while it runs. Only one runs at a time. */
+/**
+ * An operation the user started, shown while it runs. Only one operation on the system runs at a
+ * time; imports run beside them (`UiState.imports`), as they change nothing on the system.
+ */
 enum class Operation { PREPARING, CHECKING, APPLYING, REVERTING, RESTARTING, IMPORTING, CONFIGURING_BOOT }
 
 /** What the user is told about the last operation. */
@@ -42,12 +45,12 @@ sealed interface Outcome {
     data class ConfigSetAside(val name: String) : Outcome
 
     /** `kind` is the kind of the engine error, such as `restricted`, or `null` for other errors. */
-    data class Failed(val text: String, val kind: String?) : Outcome {
+    data class Failed(val text: String, val kind: String?, val log: List<LogLine> = emptyList()) : Outcome {
         val restricted: Boolean get() = kind == EngineException.RESTRICTED
 
         companion object {
             fun of(error: Exception): Failed = when (error) {
-                is EngineException -> Failed(error.message.orEmpty(), error.kind)
+                is EngineException -> Failed(error.message.orEmpty(), error.kind, error.log)
                 else -> Failed(error.message ?: error.toString(), null)
             }
         }
@@ -72,9 +75,14 @@ data class UiState(
     /** Whether the engine log is shown. */
     val logShown: Boolean = false,
     val families: Families = Families(),
+    /** How many imports of fonts run. */
+    val imports: Int = 0,
 ) {
     /** Whether an operation that needs root can be started now. */
     val idle: Boolean get() = ready && operation == null && privilege?.privilege != null
+
+    /** What the frame tells is running: the operation, or else an import. */
+    val activity: Operation? get() = operation ?: Operation.IMPORTING.takeIf { imports > 0 }
 }
 
 /**
@@ -132,7 +140,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             throw error
         } catch (error: Exception) {
             val failure = Outcome.Failed.of(error)
-            state.update { it.copy(preparationError = failure, outcome = failure, log = (error as? EngineException)?.log ?: it.log) }
+            state.update { it.copy(preparationError = failure, outcome = failure, log = failure.log) }
         } finally {
             state.update { it.copy(ready = true) }
         }
@@ -153,7 +161,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                state.update { it.copy(outcome = Outcome.Failed.of(error), log = (error as? EngineException)?.log.orEmpty()) }
+                report(error)
                 if (operation !in UNCHANGING) {
                     try {
                         check()
@@ -284,9 +292,24 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         name ?: uri.lastPathSegment.orEmpty()
     }
 
-    fun importFont(uri: Uri) = run(Operation.IMPORTING) {
-        val imported = droplet.importFont(uri, displayName(uri))
-        state.update { it.copy(outcome = Outcome.Imported(imported)) }
+    /**
+     * Imports the font of `uri`. An import changes nothing on the system, so it runs beside the
+     * operations: a file the user picked while the system was being read must not be dropped.
+     */
+    fun importFont(uri: Uri) {
+        state.update { it.copy(imports = it.imports + 1) }
+        viewModelScope.launch {
+            try {
+                val imported = droplet.importFont(uri, displayName(uri))
+                state.update { it.copy(outcome = Outcome.Imported(imported), log = emptyList()) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                report(error)
+            } finally {
+                state.update { it.copy(imports = it.imports - 1) }
+            }
+        }
     }
 
     /** Edits that touch no system state run at once, independently of operations; a failure becomes the outcome. */
@@ -297,9 +320,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                state.update { it.copy(outcome = Outcome.Failed.of(error), log = (error as? EngineException)?.log ?: it.log) }
+                report(error)
             }
         }
+    }
+
+    /** Tells `error` as the outcome, with the engine log of the attempt (none for another error). */
+    fun report(error: Exception) {
+        val failure = Outcome.Failed.of(error)
+        state.update { it.copy(outcome = failure, log = failure.log) }
     }
 
     fun removeFont(id: String) = edit { droplet.removeFont(id) }
@@ -315,7 +344,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 try {
                     droplet.rename(id, name)
                 } catch (error: Exception) {
-                    state.update { it.copy(outcome = Outcome.Failed.of(error)) }
+                    report(error)
                 }
             }
         }
@@ -357,6 +386,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         const val SHIZUKU_BINDER_TIMEOUT_MILLIS = 2_000L
 
         /** The operations that change nothing on the system, and keep the outcome told before them. */
-        val UNCHANGING = setOf(Operation.PREPARING, Operation.CHECKING, Operation.IMPORTING)
+        val UNCHANGING = setOf(Operation.PREPARING, Operation.CHECKING)
     }
 }

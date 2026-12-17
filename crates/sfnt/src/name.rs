@@ -2,35 +2,42 @@ use std::collections::HashMap;
 
 use crate::{ByteReader, ByteWriter, SFNTError};
 
-/// The text encoding of a name record, determined by its platform and encoding IDs.
+/// The text encoding of a name record, determined by its platform, encoding and language IDs
+/// ("Platform, encoding and language IDs" of the `name` chapter of the OpenType specification).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NameEncoding {
-    /// UTF-16BE limited to the Basic Multilingual Plane: the Unicode platform encodings 0 to 3
-    /// and the Windows Symbol (0) and Unicode BMP (1) encodings.
-    UCS2,
-    /// UTF-16BE: the Unicode platform encoding 4 and the Windows full Unicode encoding (10).
+    /// UTF-16BE: every string of the Unicode platform, and the strings of the Windows platform
+    /// with the Symbol (0), Unicode BMP (1) and Unicode full repertoire (10) encodings. "BMP"
+    /// describes the `cmap` subtable of the encoding; its strings are UTF-16BE all the same, and
+    /// may hold surrogate pairs.
     UTF16BE,
-    /// Mac OS Roman, used by the Macintosh platform with the Roman script.
+    /// Mac OS Roman: the Macintosh platform with the Roman script (encoding 0).
     MacRoman,
 }
 
 impl NameEncoding {
-    pub fn of(platform_id: u16, encoding_id: u16) -> Option<NameEncoding> {
+    /// The Macintosh languages whose Roman-script strings use a variant of Mac OS Roman
+    /// (Icelandic, Turkish, Croatian and Romanian), which this crate does not implement.
+    pub const MAC_ROMAN_VARIANT_LANGUAGES: [u16; 4] = [15, 17, 18, 37];
+
+    /// The encoding of strings with these IDs, or `None` for encodings this crate does not
+    /// implement: the Windows code pages (encodings 2 to 6), the non-Roman Macintosh scripts,
+    /// and the variants of Mac OS Roman.
+    pub fn of(platform_id: u16, encoding_id: u16, language_id: u16) -> Option<NameEncoding> {
         match (platform_id, encoding_id) {
-            (NameRecord::PLATFORM_UNICODE, 0..=3) | (NameRecord::PLATFORM_WINDOWS, 0 | 1) => Some(NameEncoding::UCS2),
-            (NameRecord::PLATFORM_UNICODE, 4) | (NameRecord::PLATFORM_WINDOWS, 10) => Some(NameEncoding::UTF16BE),
-            (NameRecord::PLATFORM_MACINTOSH, 0) => Some(NameEncoding::MacRoman),
+            (NameRecord::PLATFORM_UNICODE, _) | (NameRecord::PLATFORM_WINDOWS, 0 | 1 | 10) => Some(NameEncoding::UTF16BE),
+            (NameRecord::PLATFORM_MACINTOSH, 0) if !NameEncoding::MAC_ROMAN_VARIANT_LANGUAGES.contains(&language_id) => Some(NameEncoding::MacRoman),
             _ => None,
         }
     }
 
     pub fn decode(&self, bytes: &[u8]) -> Option<String> {
         match self {
-            NameEncoding::UCS2 | NameEncoding::UTF16BE => {
+            NameEncoding::UTF16BE => {
                 if !bytes.len().is_multiple_of(2) {
                     return None;
                 }
-                let units = bytes.as_chunks::<2>().0.iter().map(|unit| u16::from_be_bytes([unit[0], unit[1]]));
+                let units = bytes.as_chunks::<2>().0.iter().map(|unit| u16::from_be_bytes(*unit));
                 char::decode_utf16(units).collect::<Result<String, _>>().ok()
             }
             NameEncoding::MacRoman => {
@@ -42,8 +49,7 @@ impl NameEncoding {
     /// Encodes text, or returns `None` if the encoding cannot represent it.
     pub fn encode(&self, text: &str) -> Option<Vec<u8>> {
         match self {
-            NameEncoding::UCS2 if text.chars().any(|character| u32::from(character) > 0xFFFF) => None,
-            NameEncoding::UCS2 | NameEncoding::UTF16BE => Some(text.encode_utf16().flat_map(u16::to_be_bytes).collect()),
+            NameEncoding::UTF16BE => Some(text.encode_utf16().flat_map(u16::to_be_bytes).collect()),
             NameEncoding::MacRoman => text
                 .chars()
                 .map(|character| {
@@ -95,7 +101,7 @@ impl NameRecord {
     pub const WWS_FAMILY: u16 = 21;
 
     pub fn encoding(&self) -> Option<NameEncoding> {
-        NameEncoding::of(self.platform_id, self.encoding_id)
+        NameEncoding::of(self.platform_id, self.encoding_id, self.language_id)
     }
 
     /// Decodes the value, or returns `None` if its encoding is unknown or the bytes are invalid.
@@ -118,6 +124,10 @@ pub struct NameTable {
 }
 
 impl NameTable {
+    /// The most bytes of strings a parsed table may hold. Records may share their strings in
+    /// the storage, so a small table can name gigabytes of strings; parsing stops before that.
+    pub const MAX_STRING_BYTES: usize = 16 * 1024 * 1024;
+
     pub fn parse(data: &[u8]) -> Result<NameTable, SFNTError> {
         let mut cursor = ByteReader::new(data);
         let format = cursor.u16()?;
@@ -126,7 +136,12 @@ impl NameTable {
         }
         let count = cursor.u16()?;
         let storage = usize::from(cursor.u16()?);
-        let string = |offset: u16, length: u16| -> Result<Vec<u8>, SFNTError> {
+        let mut total = 0usize;
+        let mut string = |offset: u16, length: u16| -> Result<Vec<u8>, SFNTError> {
+            total += usize::from(length);
+            if total > NameTable::MAX_STRING_BYTES {
+                return Err(SFNTError::malformed("name table strings are too large"));
+            }
             Ok(ByteReader::at(data, storage + usize::from(offset))?.bytes(usize::from(length))?.to_vec())
         };
         let mut records = Vec::with_capacity(usize::from(count));

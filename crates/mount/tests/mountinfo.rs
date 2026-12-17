@@ -56,3 +56,25 @@ fn finds_the_topmost_mount_by_parent_chain() {
     assert_eq!(table.containing(Path::new("/system/etc/hosts")).unwrap().id, 29);
     assert!(table.top(Path::new("/vendor")).is_none());
 }
+
+#[test]
+fn paths_are_bytes_and_need_not_be_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    // The kernel escapes only space, tab, line feed and backslash; any other byte appears as it is.
+    let mut text = b"29 1 254:0 / / ro - ext4 /dev/block/dm-0 ro\n41 29 0:5 / /mnt/caf\xE9 rw - tmpfs tmpfs rw\n".to_vec();
+    text.extend_from_slice(b"42 29 0:6 / /mnt/b rw - tmpfs tmpfs rw");
+    let table = MountTable::parse(&text);
+    assert_eq!(table.entries.len(), 3, "a line that is not UTF-8 does not hide the others");
+    assert_eq!(table.entries[1].mount_point.as_os_str().as_bytes(), b"/mnt/caf\xE9");
+    assert!(table.top(Path::new(std::ffi::OsStr::from_bytes(b"/mnt/caf\xE9"))).is_some());
+    assert_eq!(MountEntry::unescape(br"\377").as_bytes(), [0xFF], "an escape may encode any byte");
+}
+
+#[test]
+fn malformed_lines_are_left_out() {
+    let table = MountTable::parse("garbage\n\n29 1 254:0 / / ro - ext4 /dev/block/dm-0 ro\nx 1 254:0 / / ro - ext4 a b\n");
+    assert_eq!(table.entries.len(), 1);
+    assert_eq!(table.entries[0].super_options, "ro");
+    let missing = MountEntry::parse("29 1 254:0 / / ro - ext4").map(|entry| entry.super_options);
+    assert_eq!(missing, None, "the source is required");
+}

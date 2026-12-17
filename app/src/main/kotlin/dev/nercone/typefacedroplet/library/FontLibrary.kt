@@ -10,6 +10,7 @@ import dev.nercone.typefacedroplet.engine.FaceInfo
 import dev.nercone.typefacedroplet.engine.FontInfo
 import dev.nercone.typefacedroplet.engine.FontSource
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
@@ -22,6 +23,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.builtins.ListSerializer
 
 /** A font file the user can choose. */
@@ -71,11 +73,22 @@ class FontLibrary(val context: Context, val engine: Engine) {
 
     fun bundled(name: String): LibraryFont? = fonts.value.firstOrNull { it.origin == LibraryFont.Origin.BUNDLED && it.name == name }
 
-    /** Loads the list and refreshes the bundled fonts if the APK changed. */
-    suspend fun load() = mutex.withLock {
-        val stored = withContext(Dispatchers.IO) {
-            runCatching { EngineJson.json.decodeFromString(serializer, index.readText()) }.getOrDefault(emptyList())
-        }
+    /**
+     * Loads the list and refreshes the bundled fonts if the APK changed. An imported font whose
+     * entry is missing from the list (a list that could not be read or stored) is found again
+     * from its file, which is named after its SHA-256. The list is stored again only when it
+     * changed, not at every start.
+     *
+     * Returns the bundled fonts whose content changed since the list was stored (an update of the
+     * application brought a new release of a font under the same asset name), as their earlier
+     * id to their new id, so that the configuration and the settings can follow them: a font is
+     * known by the SHA-256 of its bytes, which a new release changes. While there are any, the
+     * list is not stored: the caller stores it with `store` once the configuration follows the
+     * new ids, so that a process that dies in between finds the same renewals at its next start
+     * instead of a stored list that no longer tells the earlier ids.
+     */
+    suspend fun load(): Map<String, String> = mutex.withLock {
+        val stored = withContext(Dispatchers.IO) { readIndex() }
         val apk = context.applicationInfo.sourceDir
         val names = withContext(Dispatchers.IO) { context.assets.list(ASSET_DIRECTORY).orEmpty() }
             .filter { name -> EXTENSIONS.any { name.endsWith(".$it", ignoreCase = true) } }
@@ -84,11 +97,59 @@ class FontLibrary(val context: Context, val engine: Engine) {
             val source = withContext(Dispatchers.IO) {
                 context.assets.openFd("$ASSET_DIRECTORY/$name").use { descriptor -> FontSource(apk, descriptor.startOffset, descriptor.length) }
             }
-            stored.firstOrNull { it.origin == LibraryFont.Origin.BUNDLED && it.name == name && it.source == source }
+            stored.orEmpty().firstOrNull { it.origin == LibraryFont.Origin.BUNDLED && it.name == name && it.source == source }
                 ?: inspectBundled(source, name)
         }
-        val imported = stored.filter { it.origin == LibraryFont.Origin.IMPORTED && File(it.source.path).isFile }
-        publish(bundled + imported)
+        val imported = withContext(Dispatchers.IO) { stored.orEmpty().filter { it.origin == LibraryFont.Origin.IMPORTED && File(it.source.path).isFile } }
+        val recovered = recover((bundled + imported).map { it.id }.toSet())
+        val list = (bundled + imported + recovered).sortedWith(ORDER)
+        val renewals = renewals(stored.orEmpty(), bundled)
+        if (list == stored || renewals.isNotEmpty()) state.value = list else publish(list)
+        renewals
+    }
+
+    /** Stores the list as it is, which `load` leaves unstored while bundled fonts were renewed. */
+    suspend fun store() = mutex.withLock { publish(fonts.value) }
+
+    /** The stored list, or `null` when there is none or it cannot be read. */
+    fun readIndex(): List<LibraryFont>? = try {
+        EngineJson.json.decodeFromString(serializer, index.readText())
+    } catch (error: IOException) {
+        null
+    } catch (error: SerializationException) {
+        null
+    } catch (error: IllegalArgumentException) {
+        null
+    }
+
+    /**
+     * The imported fonts in the directory that `listed` lacks, inspected again; their original
+     * file names are lost, so they are named after their file. A file whose content no longer has
+     * the SHA-256 it is named after is damaged and can never be used (the engine checks it), so it
+     * is deleted; a file the engine cannot read now stays for the next load. A temporary copy left
+     * by an import that was interrupted is deleted.
+     */
+    suspend fun recover(listed: Set<String>): List<LibraryFont> {
+        val files = withContext(Dispatchers.IO) {
+            File(directory, TEMPORARY).delete()
+            directory.listFiles().orEmpty().filter { file -> FILE_NAME.matches(file.name) && file.name.substringBefore('.') !in listed }
+        }
+        return files.mapNotNull { file ->
+            val id = file.name.substringBefore('.')
+            val source = FontSource(file.absolutePath)
+            try {
+                if (engine.hash(source).value.sha256 != id) {
+                    withContext(Dispatchers.IO) { file.delete() }
+                    null
+                } else {
+                    LibraryFont(id, source, engine.inspect(source).value, LibraryFont.Origin.IMPORTED, file.name)
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                null
+            }
+        }
     }
 
     /**
@@ -110,7 +171,7 @@ class FontLibrary(val context: Context, val engine: Engine) {
      */
     suspend fun import(uri: Uri, displayName: String): LibraryFont = mutex.withLock {
         withContext(Dispatchers.IO) { directory.mkdirs() }
-        val temporary = File(directory, ".import.tmp")
+        val temporary = File(directory, TEMPORARY)
         try {
             importLocked(uri, displayName, temporary)
         } finally {
@@ -123,7 +184,7 @@ class FontLibrary(val context: Context, val engine: Engine) {
             val digest = MessageDigest.getInstance("SHA-256")
             val input = context.contentResolver.openInputStream(uri) ?: throw IllegalArgumentException("cannot open $uri")
             input.use { stream ->
-                temporary.outputStream().use { output ->
+                FileOutputStream(temporary).use { output ->
                     val buffer = ByteArray(BUFFER_SIZE)
                     while (true) {
                         val read = stream.read(buffer)
@@ -131,12 +192,17 @@ class FontLibrary(val context: Context, val engine: Engine) {
                         digest.update(buffer, 0, read)
                         output.write(buffer, 0, read)
                     }
+                    // On the storage before it is kept under its name: the list, written
+                    // durably, must never name an empty file after a power loss.
+                    output.fd.sync()
                 }
             }
             digest.digest().joinToString("") { "%02x".format(it) }
         }
         fonts.value.firstOrNull { it.id == id }?.let { return it }
         val info = engine.inspect(FontSource(temporary.absolutePath)).value
+        // The format names the file, so it must be one of the formats a name may have.
+        if (info.format !in EXTENSIONS) throw IOException("unexpected font format ${info.format}")
         val file = File(directory, "$id.${info.format}")
         withContext(Dispatchers.IO) {
             if (!temporary.renameTo(file)) throw IOException("cannot store $file")
@@ -146,18 +212,25 @@ class FontLibrary(val context: Context, val engine: Engine) {
         return font
     }
 
-    /** Removes an imported font. Bundled fonts cannot be removed. */
+    /**
+     * Removes an imported font. Bundled fonts cannot be removed. The list is stored without it
+     * before its file is deleted, and a file that cannot be deleted is an error: `load` would find
+     * the font again from its file.
+     */
     suspend fun remove(id: String) = mutex.withLock {
         val font = fonts.value.firstOrNull { it.id == id && it.origin == LibraryFont.Origin.IMPORTED } ?: return@withLock
-        withContext(Dispatchers.IO) { File(font.source.path).delete() }
         typefaces.keys.removeAll { it.id == id }
         publish(fonts.value - font)
+        withContext(Dispatchers.IO) {
+            val file = File(font.source.path)
+            if (!file.delete() && file.exists()) throw IOException("cannot delete $file")
+        }
     }
 
     /**
      * Makes `list` the library and stores it. The list is published even when it cannot be
-     * stored: the fonts exist, and the next load finds the bundled ones again; an imported font
-     * whose entry was not stored is then missing until it is imported again.
+     * stored: the fonts exist, and the next load finds the bundled ones again, and the imported
+     * ones from their files (`recover`).
      */
     suspend fun publish(list: List<LibraryFont>) {
         val sorted = list.sortedWith(ORDER)
@@ -186,11 +259,29 @@ class FontLibrary(val context: Context, val engine: Engine) {
     }
 
     companion object {
+        /**
+         * The bundled fonts of `current` that `stored` has under the same asset name with another
+         * id: earlier id to current id. Imported fonts never change their id.
+         */
+        fun renewals(stored: List<LibraryFont>, current: List<LibraryFont>): Map<String, String> {
+            val earlier = stored.filter { it.origin == LibraryFont.Origin.BUNDLED }.associate { it.name to it.id }
+            return current
+                .filter { it.origin == LibraryFont.Origin.BUNDLED }
+                .mapNotNull { font -> earlier[font.name]?.takeIf { it != font.id }?.let { it to font.id } }
+                .toMap()
+        }
+
         const val ASSET_DIRECTORY = "fonts"
         const val DIRECTORY = "fonts"
         const val INDEX = "library.json"
+
+        /** The copy of a font being imported, in `DIRECTORY`. */
+        const val TEMPORARY = ".import.tmp"
         const val BUFFER_SIZE = 256 * 1024
         val EXTENSIONS = listOf("ttf", "otf", "ttc")
+
+        /** The name of an imported font file: its SHA-256 and its format. */
+        val FILE_NAME = Regex("[0-9a-f]{64}\\.(ttf|otf|ttc)")
 
         /** Bundled fonts first, then by family, upright before italic, then by name. */
         val ORDER: Comparator<LibraryFont> = compareBy<LibraryFont> { it.origin }

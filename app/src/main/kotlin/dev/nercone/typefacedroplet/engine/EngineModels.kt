@@ -57,6 +57,21 @@ sealed interface Matcher {
             is Language -> LANGUAGE
         }
 
+    /**
+     * Whether this matches `family`, a family of a system document, as the engine decides it
+     * (`Generator::matches`): a family rule by the name of a family that has fonts, a file rule by
+     * the name of one of its files without the extension (`FamilyInfo.stem`). A language rule
+     * matches the unnamed fallback families, never a named one.
+     */
+    fun matches(family: FamilyInfo): Boolean {
+        val name = family.name ?: return false
+        return when (this) {
+            is Family -> family.files.isNotEmpty() && Pattern(pattern).matches(name)
+            is File -> family.files.any { Pattern(pattern).matches(FamilyInfo.stem(it)) }
+            is Language -> false
+        }
+    }
+
     companion object {
         const val FAMILY = "family"
         const val FILE = "file"
@@ -82,6 +97,46 @@ sealed interface Matcher {
                 ?: throw SerializationException("a matcher has exactly one key")
             return of(entry.key, entry.value.jsonPrimitive.content)
         }
+    }
+}
+
+/**
+ * A case-sensitive wildcard pattern, as the engine reads it (`pattern.rs`): `*` matches any
+ * sequence of characters (including none), `?` exactly one character, and every other character
+ * itself. It is matched without a regular expression, in time linear in practice and never
+ * exponential, whatever the pattern the user wrote.
+ */
+data class Pattern(val text: String) {
+    fun matches(name: String): Boolean {
+        // Compared by code point, as the engine compares characters: `?` matches one character
+        // outside the BMP as well, not one half of it.
+        val text = text.codePoints().toArray()
+        val name = name.codePoints().toArray()
+        val star = '*'.code
+        val any = '?'.code
+        var p = 0
+        var n = 0
+        // The position of the last `*` in the pattern, and of the name where it was met.
+        var starPattern = -1
+        var starName = 0
+        while (n < name.size) {
+            if (p < text.size && (text[p] == any || text[p] == name[n])) {
+                p++
+                n++
+            } else if (p < text.size && text[p] == star) {
+                starPattern = p
+                starName = n
+                p++
+            } else if (starPattern >= 0) {
+                p = starPattern + 1
+                starName++
+                n = starName
+            } else {
+                return false
+            }
+        }
+        while (p < text.size && text[p] == star) p++
+        return p == text.size
     }
 }
 
@@ -159,6 +214,19 @@ data class Config(
 
     fun font(id: String): FontEntry? = fonts.firstOrNull { it.id == id }
 
+    /**
+     * The configuration with every use of a font id in `ids` (an entry, a face of a role) changed
+     * to the id it maps to. An entry whose new id is already listed is dropped, so that each id
+     * stays listed once. Used when a bundled font is replaced by a new release of itself.
+     */
+    fun replaceFonts(ids: Map<String, String>): Config {
+        if (ids.isEmpty()) return this
+        return copy(
+            fonts = fonts.map { entry -> ids[entry.id]?.let { entry.copy(id = it) } ?: entry }.distinctBy { it.id },
+            roles = roles.map { role -> role.copy(faces = role.faces.map { face -> ids[face.font]?.let { face.copy(font = it) } ?: face }) },
+        )
+    }
+
     /** The rules whose action uses the role `name`. */
     fun rulesUsing(name: String): List<Rule> = rules.filter { name in it.action.roles }
 
@@ -176,6 +244,32 @@ data class Config(
         roles = roles.filter { it.name != name },
         rules = rules.mapNotNull { rule -> rule.action.withoutRole(name)?.let { rule.copy(action = it) } },
     )
+
+    /**
+     * Replaces the rule `original` with `rule`, in its place. Rules are found by value, not by an
+     * index that a screen read before another edit moved them; of identical rules, the first is
+     * replaced, which applies the same way. Without `original` in the rules, nothing changes.
+     */
+    fun replaceRule(original: Rule, rule: Rule): Config {
+        val index = rules.indexOf(original)
+        if (index < 0) return this
+        return copy(rules = rules.toMutableList().also { it[index] = rule })
+    }
+
+    /** Removes the rule `rule` (the first of identical rules); without it in the rules, nothing changes. */
+    fun deleteRule(rule: Rule): Config {
+        val index = rules.indexOf(rule)
+        if (index < 0) return this
+        return copy(rules = rules.toMutableList().also { it.removeAt(index) })
+    }
+
+    /** Moves the rule `rule` by `offset` places (negative for earlier); a move past either end changes nothing. */
+    fun moveRule(rule: Rule, offset: Int): Config {
+        val index = rules.indexOf(rule)
+        val target = index + offset
+        if (index < 0 || target !in rules.indices) return this
+        return copy(rules = rules.toMutableList().also { it.add(target, it.removeAt(index)) })
+    }
 
     /** A role name that no role has yet, based on `base`. */
     fun uniqueRoleName(base: String): String {
@@ -199,6 +293,9 @@ data class Config(
         val bytes = EngineJson.json.encodeToString(Config.serializer(), essence).toByteArray(Charsets.UTF_8)
         return MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
     }
+
+    /** Whether this version of the application knows the format of this configuration. */
+    val supported: Boolean get() = version == VERSION
 
     companion object {
         const val VERSION = 1
@@ -260,7 +357,17 @@ data class FamilyInfo(
     val variant: String? = null,
     val files: List<String> = emptyList(),
     val to: String? = null,
-)
+) {
+    companion object {
+        val FONT_EXTENSIONS = listOf("ttf", "otf", "ttc")
+
+        /** The name of a font file without its font extension (`.ttf`, `.otf`, `.ttc`, in any case), as file rules match it. */
+        fun stem(file: String): String {
+            val dot = file.lastIndexOf('.')
+            return if (dot >= 0 && file.substring(dot + 1).lowercase() in FONT_EXTENSIONS) file.substring(0, dot) else file
+        }
+    }
+}
 
 @Serializable
 data class ComponentRecord(val user: Int, val component: String, val state: String)

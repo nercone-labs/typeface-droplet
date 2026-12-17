@@ -59,6 +59,11 @@ pub struct XMLNode {
 }
 
 impl XMLNode {
+    /// The deepest nesting of elements a document may have. Font configuration documents nest
+    /// four levels at most (`familyset`, `family-list`, `family`, `font`, `axis`); the limit
+    /// keeps a hostile document from exhausting the stack when its tree is dropped.
+    pub const MAX_DEPTH: usize = 256;
+
     /// Parses a complete document and returns its root element.
     ///
     /// The document must be well-formed: exactly one root element, matching end tags,
@@ -79,6 +84,9 @@ impl XMLNode {
             match event {
                 Event::Start(tag) | Event::Empty(tag) if root.is_some() && stack.is_empty() => {
                     return Err(FontXMLError::Syntax { position: start as u64, message: format!("second root element <{}>", tag.name().as_ref()) });
+                }
+                Event::Start(_) if stack.len() >= XMLNode::MAX_DEPTH => {
+                    return Err(FontXMLError::structure(format!("elements are nested deeper than {} levels", XMLNode::MAX_DEPTH)));
                 }
                 Event::Start(tag) => stack.push(XMLNode::open(&tag, start)?),
                 Event::Empty(tag) => {

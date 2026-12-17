@@ -6,7 +6,9 @@ use android::ControlGroup;
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use typeface_droplet::{ApplyMode, Config, DropletError, Engine, FontInfo, FontSource, FontStore, Guard, GuardTarget, LogLine, Preset, SourceReader};
+use typeface_droplet::{
+    ApplyMode, Config, DropletError, Engine, FontInfo, FontSource, FontStore, Guard, GuardTarget, LogLine, Preset, RootAccess, SourceReader,
+};
 
 /// A subcommand of the command line.
 enum Command {
@@ -162,7 +164,7 @@ options: --store DIR   the store directory, an absolute path (default /data/adb/
             Command::Families => engine.families().and_then(|families| CommandLine::json(&families)),
             // The configuration lives in the private directory of the application, which only
             // an unrestricted root can read; checking first names the actual problem.
-            Command::Apply { config, mode } => Engine::require_root()
+            Command::Apply { config, mode } => RootAccess::require()
                 .and_then(|()| CommandLine::read(&config))
                 .and_then(|text| Config::parse(&text).map_err(|problem| DropletError::Config(vec![problem])))
                 .and_then(|config| engine.apply(&config, mode))
@@ -200,7 +202,7 @@ fn main() -> ExitCode {
     // while the application is cached and ends whole with it. It leaves that group before
     // anything else, and the processes it starts are outside it too. Run as the application, it
     // has nothing to leave the system for, and could not.
-    if Engine::uid() == 0 {
+    if RootAccess::is_root() {
         ControlGroup::leave_application(Path::new("/"));
     }
     let (result, log) = command_line.run();

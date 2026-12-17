@@ -1,6 +1,6 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -9,7 +9,7 @@ use serde::Serialize;
 use sfnt::{FontFile, FontFormat, FontRebuilder, NameTable, Tag};
 use sha2::{Digest, Sha256};
 
-use crate::{Config, DropletError, FaceInfo, FontEntry, FontInfo, FontSource, Log, SourceReader};
+use crate::{Config, DropletError, DurableFile, FaceInfo, FontEntry, FontInfo, FontSource, Log, SourceReader};
 
 /// One installed copy of a font: the font id, and the family name written into the copy
 /// (`None` for an unchanged copy of the source).
@@ -165,20 +165,10 @@ impl FontStore {
         Ok(())
     }
 
-    /// Writes `data` to `path` atomically (through a temporary file) and labels it with
-    /// `context`, or with the context of the store when `context` is `None`.
+    /// Writes `data` to `path` durably (`DurableFile`) and labels it with `context`, or with
+    /// the context of the store when `context` is `None`.
     pub fn write(&self, path: &Path, data: &[u8], context: Option<&str>) -> Result<(), DropletError> {
-        let temporary = path.with_extension("tmp");
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(FontStore::FILE_MODE)
-            .open(&temporary)
-            .map_err(|error| DropletError::io_at("create", &temporary, error))?;
-        file.write_all(data).and_then(|_| file.sync_all()).map_err(|error| DropletError::io_at("write", &temporary, error))?;
-        self.label(&temporary, context)?;
-        fs::rename(&temporary, path).map_err(|error| DropletError::io_at("rename", &temporary, error))
+        DurableFile::write(path, data, FontStore::FILE_MODE, |temporary| self.label(temporary, context))
     }
 
     /// Saves the configuration that the boot hook applies.
@@ -223,7 +213,7 @@ impl FontStore {
             SELinuxContext::set(&temporary, context).map_err(|error| DropletError::io_at("label", &temporary, error))?;
         }
         File::open(&temporary).and_then(|file| file.sync_all()).map_err(|error| DropletError::io_at("write", &temporary, error))?;
-        fs::rename(&temporary, &target).map_err(|error| DropletError::io_at("rename", &temporary, error))?;
+        DurableFile::rename(&temporary, &target)?;
         Ok(target)
     }
 
@@ -251,17 +241,47 @@ impl FontStore {
 
     /// Installs a font: checks that the source still has the content its id names, writes
     /// the family name if requested, and labels the result. An installed font is reused
-    /// without opening its source, which may have moved (an APK is moved by every update).
+    /// without opening its source, which may have moved (an APK is moved by every update);
+    /// an installed file that no longer reads as a font is replaced from the source.
     pub fn install(&self, entry: &FontEntry, log: &mut Log) -> Result<InstalledFont, DropletError> {
         let path = match self.installed(entry) {
-            Some(path) => path,
+            Some(path) => match FontStore::describe(entry, &path) {
+                Ok(font) => return Ok(font),
+                Err(error) => {
+                    log.warning(format!("the installed copy {} is unreadable ({error}); installing it again", path.display()));
+                    // The new copy replaces it by its rename, so a source that cannot be read
+                    // leaves it as it was; it is removed only when the new copy has another name
+                    // (another format). Removing a file that is mounted somewhere leaves the
+                    // mount as it is.
+                    let created = self.create(entry, log)?;
+                    if created != path {
+                        fs::remove_file(&path).map_err(|error| DropletError::io_at("remove", &path, error))?;
+                    }
+                    created
+                }
+            },
             None => self.create(entry, log)?,
         };
+        FontStore::describe(entry, &path)
+    }
+
+    /// Installs every copy of `requested` that `config` knows the font of.
+    pub fn install_all(&self, config: &Config, requested: &BTreeSet<FontKey>, log: &mut Log) -> Result<HashMap<FontKey, InstalledFont>, DropletError> {
+        let mut installed = HashMap::new();
+        for key in requested {
+            let Some(entry) = config.font(&key.id) else { continue };
+            installed.insert(key.clone(), self.install(&key.entry(entry), log)?);
+        }
+        Ok(installed)
+    }
+
+    /// The installed font of `entry` at `path`, with the description of its face.
+    pub fn describe(entry: &FontEntry, path: &Path) -> Result<InstalledFont, DropletError> {
         let file_name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         let index = entry.index as usize;
-        let info = FontInfo::inspect(&FontSource::file(&path)).map_err(|source| DropletError::Font { path: path.clone(), source })?;
+        let info = FontInfo::inspect(&FontSource::file(path)).map_err(|source| DropletError::Font { path: path.to_path_buf(), source })?;
         let face = info.faces.into_iter().nth(index).ok_or_else(|| DropletError::Refused(format!("{file_name} has no face {index}")))?;
-        Ok(InstalledFont { id: entry.id.clone(), family: entry.rename.clone(), file_name, path, index: entry.index, face })
+        Ok(InstalledFont { id: entry.id.clone(), family: entry.rename.clone(), file_name, path: path.to_path_buf(), index: entry.index, face })
     }
 
     /// Creates the installed file of `entry` from its source and returns its path.
@@ -282,8 +302,10 @@ impl FontStore {
         self.write_font(entry, &file, &mut reader, &temporary).inspect_err(|_| {
             let _ = fs::remove_file(&temporary);
         })?;
-        self.label(&temporary, None)?;
-        fs::rename(&temporary, &path).map_err(|error| DropletError::io_at("rename", &temporary, error))?;
+        self.label(&temporary, None).inspect_err(|_| {
+            let _ = fs::remove_file(&temporary);
+        })?;
+        DurableFile::rename(&temporary, &path)?;
         log.info(format!("installed {} as {file_name}", entry.source.path.display()));
         Ok(path)
     }

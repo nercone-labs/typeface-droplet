@@ -202,6 +202,19 @@ fn tag_parsing_pads_with_spaces() {
 }
 
 #[test]
+fn tags_have_one_to_four_non_space_characters_padded_with_trailing_spaces() {
+    // "Data Types": one to four non-space characters, padded with trailing spaces; a space
+    // must not be followed by a non-space character.
+    assert_eq!(Tag::parse("GRD "), Some(Tag(*b"GRD ")));
+    for text in [" ", "    ", " abc", "a bc", "ab c", "a  b"] {
+        assert_eq!(Tag::parse(text), None, "{text:?}");
+    }
+    assert!(Tag(*b"cvt ").is_valid());
+    assert!(!Tag(*b"    ").is_valid());
+    assert!(!Tag(*b"a\x00bc").is_valid(), "bytes outside 0x20 to 0x7E");
+}
+
+#[test]
 fn reads_structure_and_style_tables() {
     let data = sample_font();
     let mut cursor = Cursor::new(data);
@@ -372,17 +385,61 @@ fn mac_roman_encoding_round_trips() {
     assert_eq!(encoding.encode(&text).unwrap(), bytes);
     assert_eq!(encoding.decode(&[0x80, 0xA5, 0xDB]).unwrap(), "Ä•€");
     assert_eq!(encoding.encode("日本"), None);
-    // Windows encoding 1 and Unicode encodings 0 to 3 are BMP-only; 10 and 4 are full Unicode.
-    assert_eq!(NameEncoding::of(3, 1), Some(NameEncoding::UCS2));
-    assert_eq!(NameEncoding::of(3, 0), Some(NameEncoding::UCS2));
-    assert_eq!(NameEncoding::of(0, 3), Some(NameEncoding::UCS2));
-    assert_eq!(NameEncoding::of(3, 10), Some(NameEncoding::UTF16BE));
-    assert_eq!(NameEncoding::of(0, 4), Some(NameEncoding::UTF16BE));
-    assert_eq!(NameEncoding::UCS2.encode("𠮷"), None, "a character outside the BMP needs a surrogate pair");
+}
+
+#[test]
+fn name_encodings_follow_the_platform_tables_of_the_specification() {
+    // "Strings for the Unicode platform must be encoded in UTF-16BE", whatever the encoding ID.
+    for encoding in 0..=6 {
+        assert_eq!(NameEncoding::of(0, encoding, 0), Some(NameEncoding::UTF16BE), "Unicode encoding {encoding}");
+    }
+    // Windows: code pages for 3, 4 and 5; "otherwise, all string data for platform 3 must be
+    // encoded in UTF-16BE". Symbol (0), Unicode BMP (1) and full repertoire (10) are read.
+    for encoding in [0, 1, 10] {
+        assert_eq!(NameEncoding::of(3, encoding, 0x409), Some(NameEncoding::UTF16BE), "Windows encoding {encoding}");
+    }
+    for encoding in [3, 4, 5] {
+        assert_eq!(NameEncoding::of(3, encoding, 0x409), None, "Windows code page encoding {encoding}");
+    }
+    // A string of the Windows Unicode BMP encoding is UTF-16BE, and may need a surrogate pair.
     assert_eq!(NameEncoding::UTF16BE.encode("𠮷"), Some(vec![0xD8, 0x42, 0xDF, 0xB7]));
-    assert_eq!(NameEncoding::of(1, 0), Some(NameEncoding::MacRoman));
-    assert_eq!(NameEncoding::of(3, 2), None);
-    assert_eq!(NameEncoding::of(1, 1), None);
+    assert_eq!(NameEncoding::UTF16BE.decode(&[0xD8, 0x42, 0xDF, 0xB7]).as_deref(), Some("𠮷"));
+    assert_eq!(NameEncoding::UTF16BE.decode(&[0xD8, 0x42]), None, "an unpaired surrogate");
+    assert_eq!(NameEncoding::UTF16BE.decode(&[0x00]), None, "an odd length");
+    // Macintosh: the Roman script is Mac OS Roman, except for the languages that use variants of it.
+    assert_eq!(NameEncoding::of(1, 0, 0), Some(NameEncoding::MacRoman));
+    for language in [15, 17, 18, 37] {
+        assert_eq!(NameEncoding::of(1, 0, language), None, "Mac OS Roman variant of language {language}");
+    }
+    assert_eq!(NameEncoding::of(1, 1, 11), None, "Japanese script");
+}
+
+#[test]
+fn renaming_keeps_windows_records_for_names_outside_the_bmp() {
+    let mut name = NameTable::parse(&sample_names()).unwrap();
+    name.set_family("𠮷野");
+    let record = name.records.iter().find(|record| (record.platform_id, record.encoding_id, record.language_id, record.name_id) == (3, 1, 0x409, 1));
+    assert_eq!(record.and_then(NameRecord::text).as_deref(), Some("𠮷野"));
+    assert!(!name.records.iter().any(|record| record.platform_id == 1 && record.name_id == 1), "Mac OS Roman cannot hold it");
+}
+
+#[test]
+fn name_tables_whose_records_share_huge_strings_are_refused() {
+    // Records may share their strings, so a table of 125 KiB can name 5000 strings of 64 KiB
+    // each (320 MiB) at the same place of its storage.
+    let count = 5000u16;
+    let storage = 6 + 12 * count;
+    let mut data = Vec::new();
+    for field in [0u16, count, storage] {
+        data.extend_from_slice(&field.to_be_bytes());
+    }
+    for _ in 0..count {
+        for field in [3u16, 1, 0x409, 1, u16::MAX, 0] {
+            data.extend_from_slice(&field.to_be_bytes());
+        }
+    }
+    data.resize(data.len() + usize::from(u16::MAX), 0);
+    assert!(NameTable::parse(&data).is_err());
 }
 
 #[test]
@@ -399,7 +456,15 @@ fn fvar_axis_records_use_the_declared_size() {
     let mut future = fvar_table(&[], 20);
     future[0..2].copy_from_slice(&2u16.to_be_bytes());
     assert!(matches!(FVARTable::parse(&future), Err(SFNTError::Unsupported(_))));
-    assert!(matches!(FVARTable::parse(&fvar_table(&[(b"wght", 900.0, 400.0, 100.0)], 20)), Err(SFNTError::Malformed(_))));
+}
+
+#[test]
+fn fvar_axes_whose_range_misses_the_default_are_pinned_to_it() {
+    // The specification leaves this undefined; FreeType pins such an axis to its default.
+    let fvar = FVARTable::parse(&fvar_table(&[(b"wght", 900.0, 400.0, 100.0), (b"wdth", 50.0, 200.0, 150.0)], 20)).unwrap();
+    for axis in &fvar.axes {
+        assert_eq!((axis.minimum, axis.maximum), (axis.default, axis.default), "{}", axis.tag);
+    }
 }
 
 #[test]
@@ -512,4 +577,22 @@ fn collection_rebuild_changes_one_face_and_keeps_shared_tables_shared() {
     let mut zeroed = head_table(0);
     zeroed[8..12].fill(0);
     assert_eq!(checksum, reference_checksum(&zeroed));
+}
+
+#[test]
+fn a_face_cannot_be_rebuilt_without_tables() {
+    // searchRange and entrySelector are defined from the largest power of two not above
+    // numTables, which does not exist for an empty directory.
+    let original = sample_font();
+    let mut source = Cursor::new(original.clone());
+    let file = FontFile::read(&mut source).unwrap();
+    let mut rebuilder = FontRebuilder::new(&file);
+    for record in &file.faces()[0].tables {
+        rebuilder.remove(0, record.tag);
+    }
+    let mut target = Cursor::new(Vec::new());
+    assert!(matches!(rebuilder.write(&mut source, &mut target), Err(SFNTError::Malformed(_))));
+    assert!(target.into_inner().is_empty(), "nothing is written for a refused layout");
+    let empty = sfnt::TableDirectory { sfnt_version: 0x0001_0000, tables: Vec::new() };
+    assert!(empty.to_bytes().is_err());
 }

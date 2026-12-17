@@ -1,10 +1,10 @@
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{DocumentKind, DropletError, Log};
+use crate::{DocumentKind, DropletError, DurableFile, Log};
 
 /// A component the engine disabled, with the state to restore it to.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -62,6 +62,8 @@ pub struct State {
 
 impl State {
     pub const BOOT_ID: &'static str = "/proc/sys/kernel/random/boot_id";
+    /// The mode of the state file: it lies in the store, which only root can enter.
+    pub const FILE_MODE: u32 = 0o600;
 
     pub fn current_boot_id() -> String {
         fs::read_to_string(State::BOOT_ID).map(|id| id.trim().to_string()).unwrap_or_default()
@@ -84,17 +86,10 @@ impl State {
         }
     }
 
+    /// Saves the state durably (`DurableFile`): the component records must survive a power loss.
     pub fn save(&self, path: &Path) -> Result<(), DropletError> {
-        let temporary = path.with_extension("json.tmp");
         let text = serde_json::to_string_pretty(self).map_err(|error| DropletError::io("serialize the state", io::Error::other(error)))?;
-        // Written durably: the component records must survive a power loss.
-        let mut file = fs::File::create(&temporary).map_err(|error| DropletError::io_at("create", &temporary, error))?;
-        file.write_all(text.as_bytes()).and_then(|_| file.sync_all()).map_err(|error| DropletError::io_at("write", &temporary, error))?;
-        fs::rename(&temporary, path).map_err(|error| DropletError::io_at("rename", &temporary, error))?;
-        if let Some(directory) = path.parent() {
-            let _ = fs::File::open(directory).and_then(|directory| directory.sync_all());
-        }
-        Ok(())
+        DurableFile::write(path, text.as_bytes(), State::FILE_MODE, |_| Ok(()))
     }
 
     /// Whether the boot-scoped fields describe the running system.

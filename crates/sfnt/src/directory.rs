@@ -109,11 +109,16 @@ impl TableDirectory {
 
     /// Serializes the directory. The binary search fields are derived from the table count,
     /// and the records are written in ascending tag order, as the specification requires.
-    pub fn to_bytes(&self) -> Vec<u8> {
+    /// A directory must have 1 to `MAX_TABLES` tables: the search fields are not defined for
+    /// an empty one.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, SFNTError> {
+        let count = u16::try_from(self.tables.len())
+            .ok()
+            .filter(|count| (1..=TableDirectory::MAX_TABLES).contains(count))
+            .ok_or_else(|| SFNTError::malformed(format!("a table directory cannot hold {} tables", self.tables.len())))?;
         let mut tables = self.tables.clone();
         tables.sort_by_key(|record| record.tag);
-        let count = tables.len() as u16;
-        let entry_selector = if count == 0 { 0 } else { 15 - count.leading_zeros() as u16 };
+        let entry_selector = 15 - count.leading_zeros() as u16;
         let search_range = (1u16 << entry_selector) * 16;
         let mut writer = ByteWriter::with_capacity(self.size());
         writer.u32(self.sfnt_version);
@@ -127,6 +132,6 @@ impl TableDirectory {
             writer.u32(record.offset);
             writer.u32(record.length);
         }
-        writer.into_bytes()
+        Ok(writer.into_bytes())
     }
 }

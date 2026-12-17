@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::{Config, DropletError, FontStore};
+use crate::{Config, DropletError, DurableFile, FontStore};
 
 /// A root manager that runs boot scripts from `/data/adb` before the Android framework starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
@@ -113,25 +113,25 @@ impl BootHook {
                 fs::set_permissions(directory, fs::Permissions::from_mode(BootHook::DIRECTORY_MODE))
                     .map_err(|error| DropletError::io_at("set the mode of", directory, error))?;
             }
-            let path = directory.join(BootHook::FILE_NAME);
-            let temporary = path.with_extension("tmp");
-            fs::write(&temporary, &script).map_err(|error| DropletError::io_at("write", &temporary, error))?;
-            fs::set_permissions(&temporary, fs::Permissions::from_mode(BootHook::SCRIPT_MODE))
-                .map_err(|error| DropletError::io_at("set the mode of", &temporary, error))?;
-            fs::rename(&temporary, &path).map_err(|error| DropletError::io_at("rename", &temporary, error))?;
+            // Written durably: after a power loss, an empty script would silently stop the
+            // configuration from being applied at boot.
+            DurableFile::write(&directory.join(BootHook::FILE_NAME), script.as_bytes(), BootHook::SCRIPT_MODE, |_| Ok(()))?;
         }
         // Every script now runs the copy of this version; the copies of earlier versions are no longer run.
         store.remove_legacy_executables()?;
         Ok(BootHook::current())
     }
 
-    /// Removes every script of this engine, and the copies of the engine that earlier versions
-    /// installed under other names, which no script runs any more.
+    /// Removes every script of this engine, with a temporary copy that an interrupted install
+    /// left beside it, and the copies of the engine that earlier versions installed under other
+    /// names, which no script runs any more.
     pub fn remove(store: &FontStore) -> Result<BootHook, DropletError> {
-        for path in BootHook::candidates() {
-            match fs::remove_file(&path) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(DropletError::io_at("remove", &path, error)),
-                _ => {}
+        for script in BootHook::candidates() {
+            for path in [DurableFile::temporary(&script), script] {
+                match fs::remove_file(&path) {
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(DropletError::io_at("remove", &path, error)),
+                    _ => {}
+                }
             }
         }
         store.remove_legacy_executables()?;

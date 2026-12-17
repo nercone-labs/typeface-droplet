@@ -16,14 +16,17 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerializationException
 
 /**
- * The configuration the user edits, stored as `config.json` in the format of the engine.
+ * The configurations of the application, in the format of the engine: the one the user edits
+ * (`config.json`), and a copy of the one the engine applied last (`applied-config.json`), which
+ * the application applies again after a boot.
  *
- * `fonts` always lists every font of the library (keeping the family name the user set for
- * each), so that roles may refer to any of them; the engine only installs the fonts that
- * the rules actually use.
+ * `fonts` of the edited configuration always lists every font of the library (keeping the family
+ * name the user set for each), so that roles may refer to any of them; the engine only installs
+ * the fonts that the rules actually use.
  */
 class ConfigRepository(context: Context) {
     val file = File(context.filesDir, FILE)
+    val appliedFile = File(context.filesDir, APPLIED_FILE)
     private val state = MutableStateFlow<Config?>(null)
     val config: StateFlow<Config?> = state
     val mutex = Mutex()
@@ -37,22 +40,15 @@ class ConfigRepository(context: Context) {
 
     /**
      * Reads the stored configuration, or `null` when there is none. A file that cannot be
-     * decoded (written by a newer version, or damaged) is moved aside, to a name of its own
-     * (`setAside`), rather than overwritten, so that the rules the user wrote are not lost when a
-     * new configuration is made. A failure to read the file at all (`IOException`) is thrown: the
-     * file may be fine, and must not be replaced.
+     * decoded (damaged, or written by a version of another format) is moved aside, to a name of
+     * its own (`setAside`), rather than overwritten, so that the rules the user wrote are not lost
+     * when a new configuration is made. A failure to read the file at all (`IOException`) is
+     * thrown: the file may be fine, and must not be replaced.
      */
     suspend fun load(): Config? = mutex.withLock {
         val loaded = withContext(Dispatchers.IO) {
             if (!file.exists()) return@withContext null
-            val text = file.readText()
-            try {
-                EngineJson.json.decodeFromString(Config.serializer(), text)
-            } catch (error: SerializationException) {
-                moveAside()
-            } catch (error: IllegalArgumentException) {
-                moveAside()
-            }
+            decode(file.readText()) ?: moveAside()
         }
         state.value = loaded
         loaded
@@ -70,7 +66,10 @@ class ConfigRepository(context: Context) {
 
     /** Replaces the configuration with `transform` of the current one, if there is one. */
     suspend fun update(transform: suspend (Config) -> Config) = mutex.withLock {
-        state.value?.let { write(transform(it)) }
+        state.value?.let { current ->
+            val next = transform(current)
+            if (next != current) write(next)
+        }
     }
 
     /** Writes `next` whole (to a temporary file that replaces the old one), then publishes it. */
@@ -79,8 +78,26 @@ class ConfigRepository(context: Context) {
         state.value = next
     }
 
+    /**
+     * The configuration the engine applied last, as it was handed to the engine, or `null` when
+     * there is none (nothing was applied since a version that keeps it) or it cannot be read.
+     */
+    suspend fun loadApplied(): Config? = withContext(Dispatchers.IO) {
+        try {
+            decode(appliedFile.readText())
+        } catch (error: IOException) {
+            null
+        }
+    }
+
+    /** Keeps `applied`, which the engine has just applied, for `loadApplied`. */
+    suspend fun saveApplied(applied: Config) = withContext(Dispatchers.IO) {
+        DurableFile.write(appliedFile, EngineJson.json.encodeToString(Config.serializer(), applied))
+    }
+
     companion object {
         const val FILE = "config.json"
+        const val APPLIED_FILE = "applied-config.json"
         const val UNREADABLE_SUFFIX = ".unreadable"
 
         /**
@@ -89,6 +106,23 @@ class ConfigRepository(context: Context) {
          * it replaces (Roboto, Google Sans, Noto Serif, ...), which a fixed name would prevent.
          */
         val FORMER_DEFAULT_NAMES = setOf("Roboto", "Noto Serif", "Droid Sans Mono")
+
+        /**
+         * The configuration `text` holds, or `null` when it is not one this version can use: it
+         * cannot be decoded, or it says a version of the format other than `Config.VERSION`. A
+         * configuration of another version is not decoded as this one: its fields this version
+         * does not know would be dropped when it is written again.
+         */
+        fun decode(text: String): Config? {
+            val config = try {
+                EngineJson.json.decodeFromString(Config.serializer(), text)
+            } catch (error: SerializationException) {
+                return null
+            } catch (error: IllegalArgumentException) {
+                return null
+            }
+            return config.takeIf { it.supported }
+        }
 
         /**
          * Gives every font the family name the user wrote (`names`). A name the configuration has
@@ -102,6 +136,17 @@ class ConfigRepository(context: Context) {
             val known = config.fonts.associateBy { it.id }
             val fonts = library.map { font -> known[font.id]?.copy(source = font.source) ?: FontEntry(font.id, font.source) }
             return config.copy(fonts = fonts)
+        }
+
+        /**
+         * Points the fonts of `config` at where the library has them now (an update of the
+         * application moves the bundled fonts), for the engine. A font the library no longer has
+         * keeps its entry: the engine uses the copy it installed (it is found by id, without the
+         * source), and the configuration applied before a font was removed is still whole.
+         */
+        fun relocate(config: Config, library: List<LibraryFont>): Config {
+            val sources = library.associate { it.id to it.source }
+            return config.copy(fonts = config.fonts.map { entry -> sources[entry.id]?.let { entry.copy(source = it) } ?: entry })
         }
     }
 }

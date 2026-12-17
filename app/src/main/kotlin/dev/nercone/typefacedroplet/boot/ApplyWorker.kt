@@ -26,10 +26,12 @@ import kotlinx.coroutines.CancellationException
 class ApplyWorker(context: Context, parameters: WorkerParameters) : CoroutineWorker(context, parameters) {
     override suspend fun doWork(): Result {
         val droplet = (applicationContext as DropletApplication).droplet
-        if (droplet.awaitsShizuku() && droplet.selectPrivilege().privilege == null) {
-            droplet.shizuku.awaitBinder(BINDER_TIMEOUT_MILLIS)
-        }
         return try {
+            // Shizuku is waited for only when nothing else can run the engine now: a privilege
+            // that is available at once is not kept waiting for one that may never start.
+            if (droplet.awaitsShizuku() && droplet.selectPrivilege().privilege == null) {
+                droplet.shizuku.awaitBinder(BINDER_TIMEOUT_MILLIS)
+            }
             droplet.initialize()
             val applied = droplet.applyAfterBoot()
             if (applied?.report?.reload == ReloadOutcome.IGNORED) notify(applicationContext.getString(R.string.boot_not_reloaded))

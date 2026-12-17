@@ -68,7 +68,7 @@ impl Preset {
             rules: Vec::new(),
             components: Preset::COMPONENTS.iter().map(|component| component.to_string()).collect(),
             restart: Preset::RESTART.iter().map(|target| target.to_string()).collect(),
-            guard_seconds: 60,
+            guard_seconds: Config::default_guard_seconds(),
             allow_unknown_versions: false,
         };
         let roles =

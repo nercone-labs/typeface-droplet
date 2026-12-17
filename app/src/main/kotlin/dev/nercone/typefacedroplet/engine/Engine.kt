@@ -23,12 +23,17 @@ class Engine(val context: Context) {
     /** Runs the engine as the application. */
     suspend fun <T> run(arguments: List<String>, serializer: KSerializer<T>, timeoutMillis: Long = TIMEOUT_MILLIS): EngineResult<T> =
         withContext(Dispatchers.IO) {
-            EngineProtocol.read(json, ProcessRunner.run(listOf(executable) + arguments, timeoutMillis), serializer)
+            EngineProtocol.read(json, ProcessRunner.result(listOf(executable) + arguments, timeoutMillis), serializer)
         }
 
-    /** Runs the engine through `privilege`. */
+    /**
+     * Runs the engine through `privilege`. The response is decoded off the main thread too: the
+     * families of the system or a long log make a document of hundreds of kilobytes.
+     */
     suspend fun <T> run(privilege: Privilege, arguments: List<String>, serializer: KSerializer<T>, timeoutMillis: Long = TIMEOUT_MILLIS): EngineResult<T> =
-        EngineProtocol.read(json, privilege.execute(listOf(executable) + arguments + listOf("--store", STORE), timeoutMillis), serializer)
+        withContext(Dispatchers.IO) {
+            EngineProtocol.read(json, privilege.execute(listOf(executable) + arguments + listOf("--store", STORE), timeoutMillis), serializer)
+        }
 
     suspend fun inspect(source: FontSource): EngineResult<FontInfo> = run(sourceArguments("inspect", source), FontInfo.serializer())
 
@@ -51,26 +56,15 @@ class Engine(val context: Context) {
 
     /**
      * Applies `config`. The configuration file must stay readable by the privileged user, so it
-     * lives in the files directory; it is written whole before the engine reads it.
+     * lives in the files directory; it is written whole before the engine reads it. Keeping a
+     * copy of what was applied is the caller's (`ConfigRepository.saveApplied`), once this
+     * succeeded.
      */
     suspend fun apply(privilege: Privilege, config: Config, boot: Boolean): EngineResult<ApplyReport> {
-        val text = json.encodeToString(Config.serializer(), config)
         val file = File(context.filesDir, APPLYING_CONFIG)
-        withContext(Dispatchers.IO) { DurableFile.write(file, text) }
+        withContext(Dispatchers.IO) { DurableFile.write(file, json.encodeToString(Config.serializer(), config)) }
         val arguments = listOf("apply", file.absolutePath) + if (boot) listOf("--boot") else emptyList()
-        val result = run(privilege, arguments, ApplyReport.serializer(), LONG_TIMEOUT_MILLIS)
-        // Kept once the engine applied it, so that a failed application never becomes the one
-        // that a boot applies again (`appliedConfig`).
-        withContext(NonCancellable + Dispatchers.IO) { DurableFile.write(File(context.filesDir, APPLIED_CONFIG), text) }
-        return result
-    }
-
-    /**
-     * The configuration the engine applied last, as it was written for the engine, or `null`
-     * when there is none (nothing was applied since this version) or it cannot be read.
-     */
-    suspend fun appliedConfig(): Config? = withContext(Dispatchers.IO) {
-        runCatching { json.decodeFromString(Config.serializer(), File(context.filesDir, APPLIED_CONFIG).readText()) }.getOrNull()
+        return run(privilege, arguments, ApplyReport.serializer(), LONG_TIMEOUT_MILLIS)
     }
 
     suspend fun revert(privilege: Privilege): EngineResult<RevertReport> = run(privilege, listOf("revert"), RevertReport.serializer())
@@ -97,10 +91,9 @@ class Engine(val context: Context) {
      * other's input.
      */
     suspend fun <T> withTemporary(prefix: String, text: String, block: suspend (File) -> T): T {
-        val file = withContext(Dispatchers.IO) {
-            File.createTempFile("$prefix-", ".json", context.cacheDir.apply { mkdirs() }).apply { writeText(text) }
-        }
+        val file = withContext(Dispatchers.IO) { File.createTempFile("$prefix-", ".json", context.cacheDir.apply { mkdirs() }) }
         try {
+            withContext(Dispatchers.IO) { file.writeText(text) }
             return block(file)
         } finally {
             withContext(NonCancellable + Dispatchers.IO) { file.delete() }
@@ -112,9 +105,6 @@ class Engine(val context: Context) {
         const val STORE = "/data/adb/typeface-droplet"
         /** The configuration handed to the engine by `apply`, which it must read whole. */
         const val APPLYING_CONFIG = "applying-config.json"
-
-        /** The configuration the engine applied last (`appliedConfig`). */
-        const val APPLIED_CONFIG = "applied-config.json"
         const val TIMEOUT_MILLIS = 60_000L
 
         /** Applying installs fonts, which may take minutes for large fonts on slow storage. */

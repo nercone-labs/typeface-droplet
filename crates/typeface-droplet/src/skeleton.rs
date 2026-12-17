@@ -1,4 +1,5 @@
 use std::fs::{self, File};
+use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -24,6 +25,8 @@ impl FontDirectory {
     pub const SOURCE: &'static str = "typeface-droplet";
     /// The size limit of the skeleton tmpfs. It holds only empty placeholders.
     pub const TMPFS_SIZE: &'static str = "1m";
+    /// The mode of the placeholders of files, which every process must be able to read.
+    pub const FILE_MODE: u32 = 0o644;
 
     /// The directory at `path`, with symbolic links resolved so that it matches mountinfo.
     pub fn new(path: impl Into<PathBuf>) -> FontDirectory {
@@ -44,7 +47,10 @@ impl FontDirectory {
         // look up fonts in it; system_file is the label of system font directories.
         let context = SELinuxContext::get(&self.path).ok();
         fs::create_dir_all(staging).map_err(|error| DropletError::io_at("create", staging, error))?;
-        Mount::tmpfs(FontDirectory::SOURCE, staging, &format!("mode={:o},size={}", metadata.mode() & 0o7777, FontDirectory::TMPFS_SIZE))?;
+        if let Err(error) = Mount::tmpfs(FontDirectory::SOURCE, staging, &format!("mode={:o},size={}", metadata.mode() & 0o7777, FontDirectory::TMPFS_SIZE)) {
+            let _ = fs::remove_dir(staging);
+            return Err(error.into());
+        }
         let result = self.populate(staging, &metadata, context.as_deref()).and_then(|()| Ok(Mount::bind_recursive(staging, &self.path)?));
         // The staging mount is only a construction site; the skeleton lives on at `path`.
         // The recursive bind made the skeleton a peer of the staging mount, so unmounting
@@ -91,7 +97,7 @@ impl FontDirectory {
                 fs::create_dir(&placeholder).map_err(|error| DropletError::io_at("create", &placeholder, error))?;
             } else if kind.is_file() {
                 File::create(&placeholder).map_err(|error| DropletError::io_at("create", &placeholder, error))?;
-                fs::set_permissions(&placeholder, fs::Permissions::from_mode(0o644))
+                fs::set_permissions(&placeholder, fs::Permissions::from_mode(FontDirectory::FILE_MODE))
                     .map_err(|error| DropletError::io_at("set the mode of", &placeholder, error))?;
             } else {
                 continue;
@@ -102,18 +108,32 @@ impl FontDirectory {
         Ok(())
     }
 
-    /// Adds `file` to the directory under `name`, unless an entry of that name exists.
-    /// Returns whether it was added.
-    pub fn add(&self, file: &Path, name: &str) -> Result<bool, DropletError> {
+    /// Adds `file` to the directory under `name`, unless an entry of that name shows a file
+    /// already. Returns whether it was added. `table` is the mount table of the namespace.
+    ///
+    /// A placeholder of that name with nothing mounted on it is one an engine left when it ended
+    /// between creating it and binding the file onto it; it would hide the font until the next
+    /// boot, so the file is bound onto it. Every original entry of a skeleton has its original
+    /// mounted on it, so no other entry is ever taken for such a placeholder.
+    pub fn add(&self, file: &Path, name: &str, table: &MountTable) -> Result<bool, DropletError> {
         let target = self.path.join(name);
-        if fs::symlink_metadata(&target).is_ok() {
-            return Ok(false);
-        }
-        File::create(&target).map_err(|error| DropletError::io_at("create", &target, error))?;
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).map_err(|error| DropletError::io_at("set the mode of", &target, error))?;
-        if let Err(error) = Mount::bind(file, &target) {
-            let _ = fs::remove_file(&target);
-            return Err(error.into());
+        let created = match fs::symlink_metadata(&target) {
+            Ok(metadata) if metadata.is_file() && metadata.len() == 0 && table.top(&target).is_none() => false,
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                File::create(&target).map_err(|error| DropletError::io_at("create", &target, error))?;
+                true
+            }
+            Err(error) => return Err(DropletError::io_at("read", &target, error)),
+        };
+        let bound = fs::set_permissions(&target, fs::Permissions::from_mode(FontDirectory::FILE_MODE))
+            .map_err(|error| DropletError::io_at("set the mode of", &target, error))
+            .and_then(|()| Ok(Mount::bind(file, &target)?));
+        if let Err(error) = bound {
+            if created {
+                let _ = fs::remove_file(&target);
+            }
+            return Err(error);
         }
         Mount::remount_bind_readonly(&target)?;
         Ok(true)

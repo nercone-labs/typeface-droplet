@@ -19,7 +19,9 @@ impl Axis {
     fn from_node(node: &XMLNode) -> Result<Axis, FontXMLError> {
         let tag = node.attribute("tag").ok_or_else(|| FontXMLError::structure("<axis> has no tag attribute"))?;
         let value = node.attribute("stylevalue").ok_or_else(|| FontXMLError::structure("<axis> has no stylevalue attribute"))?;
-        if value.parse::<f32>().is_err() {
+        // `FontListParser` reads it with `Float.parseFloat`, which ignores the characters up to
+        // U+0020 around the number (`String.trim`).
+        if value.trim_matches(|character| character <= ' ').parse::<f32>().is_err() {
             return Err(FontXMLError::structure(format!("<axis tag=\"{tag}\"> has an invalid stylevalue \"{value}\"")));
         }
         Ok(Axis::new(tag, value))

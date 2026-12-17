@@ -107,8 +107,8 @@ impl<'a> FontRebuilder<'a> {
                 }
                 layout.push((tag, blocks.len() - 1));
             }
-            if layout.len() > usize::from(TableDirectory::MAX_TABLES) {
-                return Err(SFNTError::malformed(format!("face {index} would have more than {} tables", TableDirectory::MAX_TABLES)));
+            if layout.is_empty() || layout.len() > usize::from(TableDirectory::MAX_TABLES) {
+                return Err(SFNTError::malformed(format!("face {index} would have {} tables, not 1 to {}", layout.len(), TableDirectory::MAX_TABLES)));
             }
             layout.sort_by_key(|(tag, _)| *tag);
             layouts.push(layout);
@@ -206,7 +206,7 @@ impl<'a> FontRebuilder<'a> {
                     .map(|(tag, block)| TableRecord { tag: *tag, checksum: checksums[*block], offset: offsets[*block], length: lengths[*block] })
                     .collect(),
             };
-            headers.bytes(&directory.to_bytes());
+            headers.bytes(&directory.to_bytes()?);
         }
         let headers = headers.into_bytes();
         target.seek(SeekFrom::Start(0))?;

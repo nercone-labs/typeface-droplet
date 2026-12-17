@@ -5,7 +5,7 @@ use android::ComponentName;
 use serde::{Deserialize, Serialize};
 use sfnt::Tag;
 
-use crate::Pattern;
+use crate::{DropletError, Pattern};
 
 /// Where the bytes of a font file are: a whole file, or a range of a file
 /// (such as an uncompressed asset inside an APK).
@@ -200,6 +200,12 @@ impl Config {
     pub fn used_fonts(&self) -> Vec<&FontEntry> {
         let ids: HashSet<&str> = self.used_roles().iter().flat_map(|role| role.faces.iter().map(|face| face.font.as_str())).collect();
         self.fonts.iter().filter(|font| ids.contains(font.id.as_str())).collect()
+    }
+
+    /// Refuses a configuration with problems (`Config::validate`), naming every one.
+    pub fn check(&self) -> Result<(), DropletError> {
+        let problems = self.validate();
+        if problems.is_empty() { Ok(()) } else { Err(DropletError::Config(problems)) }
     }
 
     /// Checks every reference and value, and returns a description of each problem.

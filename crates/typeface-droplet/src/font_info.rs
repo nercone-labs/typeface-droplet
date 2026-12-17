@@ -71,7 +71,8 @@ impl Seek for SourceReader {
             SeekFrom::Current(delta) => self.position.checked_add_signed(delta),
         }
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek before the start of the range"))?;
-        self.file.seek(SeekFrom::Start(self.start + target))?;
+        let absolute = self.start.checked_add(target).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek beyond the largest offset"))?;
+        self.file.seek(SeekFrom::Start(absolute))?;
         self.position = target;
         Ok(target)
     }
@@ -106,11 +107,14 @@ pub struct FaceInfo {
 }
 
 impl FaceInfo {
+    /// Describes the face of `directory`. A table of a version this engine does not know is
+    /// treated as missing, as the OpenType specification asks of readers ("Table Version
+    /// Numbers"); a table that is malformed fails the reading.
     pub fn read<R: Read + Seek>(reader: &mut R, directory: &TableDirectory, index: u32) -> Result<FaceInfo, SFNTError> {
-        let name = directory.read_table(reader, Tag::NAME)?.map(|data| NameTable::parse(&data)).transpose()?;
-        let os2 = directory.read_table(reader, Tag::OS2)?.map(|data| OS2Table::parse(&data)).transpose()?;
-        let head = directory.read_table(reader, Tag::HEAD)?.map(|data| HeadTable::parse(&data)).transpose()?;
-        let fvar = directory.read_table(reader, Tag::FVAR)?.map(|data| FVARTable::parse(&data)).transpose()?;
+        let name = FaceInfo::table(reader, directory, Tag::NAME, NameTable::parse)?;
+        let os2 = FaceInfo::table(reader, directory, Tag::OS2, OS2Table::parse)?;
+        let head = FaceInfo::table(reader, directory, Tag::HEAD, HeadTable::parse)?;
+        let fvar = FaceInfo::table(reader, directory, Tag::FVAR, FVARTable::parse)?;
         let text = |id| name.as_ref().and_then(|name| name.text(id));
         Ok(FaceInfo {
             index,
@@ -141,6 +145,22 @@ impl FaceInfo {
                 .unwrap_or_default(),
             instances: fvar.map_or(0, |fvar| fvar.instance_count),
         })
+    }
+
+    /// Reads and parses the table `tag`, or returns `None` if the face has none, or has one
+    /// of a version `parse` does not know (`SFNTError::Unsupported`).
+    pub fn table<R: Read + Seek, T>(
+        reader: &mut R,
+        directory: &TableDirectory,
+        tag: Tag,
+        parse: impl FnOnce(&[u8]) -> Result<T, SFNTError>,
+    ) -> Result<Option<T>, SFNTError> {
+        let Some(data) = directory.read_table(reader, tag)? else { return Ok(None) };
+        match parse(&data) {
+            Ok(table) => Ok(Some(table)),
+            Err(SFNTError::Unsupported(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// The axis `tag`. Tags are compared as OpenType tags, so `"GRD"` finds the axis `"GRD "`.

@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use typeface_droplet::{BootHook, Config, Engine, FontStore, Preset, RootManager};
+use typeface_droplet::{BootHook, Config, FontStore, PackageDirectories, Preset, RootManager};
 
 fn temporary(name: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!("droplet-boot-{name}-{}", std::process::id()));
@@ -85,12 +85,12 @@ fn installed_applications_are_found_in_both_directory_layouts() {
     fs::create_dir_all(old.join("com.example.app-1")).unwrap();
     fs::create_dir_all(new.join("~~random==").join("com.example.other-AbC==")).unwrap();
     fs::create_dir_all(new.join("com.example.prefix")).unwrap();
-    let directories = [old.as_path(), new.as_path()];
-    assert!(Engine::is_package_present_in(&directories, "com.example.app"));
-    assert!(Engine::is_package_present_in(&directories, "com.example.other"));
-    assert!(!Engine::is_package_present_in(&directories, "com.example"), "a package is not a prefix of another");
-    assert!(!Engine::is_package_present_in(&directories, "com.example.prefix"), "the suffix separator is required");
-    assert!(Engine::is_package_present_in(&[directory.join("missing").as_path()], "com.example.missing"), "unreadable directories count as present");
+    let directories = PackageDirectories::new(vec![old, new]);
+    assert!(directories.contains("com.example.app"));
+    assert!(directories.contains("com.example.other"));
+    assert!(!directories.contains("com.example"), "a package is not a prefix of another");
+    assert!(!directories.contains("com.example.prefix"), "the suffix separator is required");
+    assert!(PackageDirectories::new(vec![directory.join("missing")]).contains("com.example.missing"), "unreadable directories count as present");
     fs::remove_dir_all(directory).unwrap();
 }
 

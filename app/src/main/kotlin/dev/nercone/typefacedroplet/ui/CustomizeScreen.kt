@@ -39,6 +39,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.Alignment
@@ -52,12 +54,15 @@ import dev.nercone.typefacedroplet.engine.Config
 import dev.nercone.typefacedroplet.engine.Face
 import dev.nercone.typefacedroplet.engine.FaceStyle
 import dev.nercone.typefacedroplet.engine.FallbackEntry
-import dev.nercone.typefacedroplet.engine.FamilyInfo
 import dev.nercone.typefacedroplet.engine.Matcher
 import dev.nercone.typefacedroplet.engine.Role
 import dev.nercone.typefacedroplet.engine.Rule
 import dev.nercone.typefacedroplet.library.LibraryFont
 import dev.nercone.typefacedroplet.ui.Notices.notices
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.MapSerializer
+import kotlinx.serialization.builtins.nullable
+import kotlinx.serialization.builtins.serializer
 
 /**
  * Roles and rules, edited by hand, and the families of the system they apply to.
@@ -70,23 +75,45 @@ object CustomizeScreen {
         SYSTEM(R.string.tab_system),
     }
 
-    /** What the screen shows: the tab and the open editor. The floating action button opens editors too. */
-    class State {
-        var tab by mutableStateOf(Tab.ROLES)
+    /**
+     * What the screen shows: the tab and the open editor. The floating action button opens
+     * editors too. It is kept across configuration changes (`SAVER`).
+     */
+    class State(tab: Tab = Tab.ROLES, role: String? = null, rule: Int? = null, assign: String? = null) {
+        var tab by mutableStateOf(tab)
 
         /** The role being edited: its name, or `NEW` for a new role. */
-        var role by mutableStateOf<String?>(null)
+        var role by mutableStateOf(role)
 
         /** The rule being edited: its index, or `NEW_RULE` for a new rule. */
-        var rule by mutableStateOf<Int?>(null)
+        var rule by mutableStateOf(rule)
 
         /** The system family being assigned a role or a font. */
-        var assign by mutableStateOf<String?>(null)
+        var assign by mutableStateOf(assign)
+
+        companion object {
+            val SAVER: Saver<State, Any> = listSaver(
+                save = { listOf(it.tab.name, it.role, it.rule, it.assign) },
+                restore = { values ->
+                    State(
+                        Tab.entries.firstOrNull { it.name == values[0] } ?: Tab.ROLES,
+                        values[1] as String?,
+                        values[2] as Int?,
+                        values[3] as String?,
+                    )
+                },
+            )
+        }
     }
 
     /** The name the role editor uses for a role that does not exist yet. */
     const val NEW = ""
     const val NEW_RULE = -1
+
+    val FACES_SAVER = Savers.json(ListSerializer(Face.serializer()))
+    val AXES_SAVER = Savers.json(MapSerializer(String.serializer(), Float.serializer()))
+    val ENTRIES_SAVER = Savers.json(ListSerializer(FallbackEntry.serializer()))
+    val RULE_SAVER = Savers.json(Rule.serializer().nullable)
 
     @Composable
     fun FloatingButton(state: State, enabled: Boolean) {
@@ -134,17 +161,18 @@ object CustomizeScreen {
             )
         }
         state.rule?.let { index ->
+            // The rule is edited by its value, taken when the editor opens and kept with the
+            // saved state: by the time it is saved, the index may name another rule.
+            val original = rememberSaveable(index, stateSaver = RULE_SAVER) { mutableStateOf(config.rules.getOrNull(index).takeIf { index != NEW_RULE }) }.value
             RuleEditor(
-                original = config.rules.getOrNull(index),
+                original = original,
                 roles = config.roles.map { it.name },
                 onSave = { rule ->
-                    model.customize { current ->
-                        current.copy(rules = if (index == NEW_RULE) current.rules + rule else current.rules.toMutableList().also { it[index] = rule })
-                    }
+                    model.customize { current -> if (original == null) current.copy(rules = current.rules + rule) else current.replaceRule(original, rule) }
                     state.rule = null
                 },
                 onDelete = {
-                    if (index != NEW_RULE) model.customize { current -> current.copy(rules = current.rules.toMutableList().also { it.removeAt(index) }) }
+                    if (original != null) model.customize { it.deleteRule(original) }
                     state.rule = null
                 },
                 onDismiss = { state.rule = null },
@@ -195,10 +223,10 @@ object CustomizeScreen {
                 supportingContent = { Text(Labels.action(rule.action)) },
                 trailingContent = {
                     Row {
-                        IconButton(onClick = { model.customize { it.copy(rules = move(it.rules, index, -1)) } }, enabled = index > 0) {
+                        IconButton(onClick = { model.customize { it.moveRule(rule, -1) } }, enabled = index > 0) {
                             Icon(Icons.Default.ArrowUpward, stringResource(R.string.move_up))
                         }
-                        IconButton(onClick = { model.customize { it.copy(rules = move(it.rules, index, 1)) } }, enabled = index < config.rules.lastIndex) {
+                        IconButton(onClick = { model.customize { it.moveRule(rule, 1) } }, enabled = index < config.rules.lastIndex) {
                             Icon(Icons.Default.ArrowDownward, stringResource(R.string.move_down))
                         }
                     }
@@ -235,7 +263,7 @@ object CustomizeScreen {
         val names = named.keys.sorted()
         itemsIndexed(names, key = { _, name -> "family:$name" }) { index, name ->
             val infos = named.getValue(name)
-            val rule = config.rules.firstOrNull { rule -> matches(rule.match, infos.first()) }
+            val rule = config.rules.firstOrNull { rule -> rule.match.matches(infos.first()) }
             Widgets.Item(
                 index = index,
                 count = names.size,
@@ -247,12 +275,6 @@ object CustomizeScreen {
         }
     }
 
-    fun move(rules: List<Rule>, index: Int, offset: Int): List<Rule> {
-        val target = index + offset
-        if (target !in rules.indices) return rules
-        return rules.toMutableList().also { it.add(target, it.removeAt(index)) }
-    }
-
     @Composable
     fun faceSummary(face: Face, fonts: List<LibraryFont>): String {
         val name = fonts.firstOrNull { it.id == face.font }?.label ?: stringResource(R.string.font_missing)
@@ -261,36 +283,11 @@ object CustomizeScreen {
         return listOfNotNull(name, style, weight).joinToString(" · ")
     }
 
-    /** Whether `matcher` matches the named family `family`, as the engine decides it (wildcards `*` and `?`). */
-    fun matches(matcher: Matcher, family: FamilyInfo): Boolean = when (matcher) {
-        is Matcher.Family -> family.name?.let { wildcard(matcher.pattern, it) } == true
-        is Matcher.File -> family.name != null && family.files.any { file -> wildcard(matcher.pattern, stem(file)) }
-        is Matcher.Language -> false
-    }
-
-    /** The file name without a font extension (`.ttf`, `.otf`, `.ttc`, in any case). */
-    fun stem(file: String): String {
-        val dot = file.lastIndexOf('.')
-        return if (dot > 0 && file.substring(dot + 1).lowercase() in listOf("ttf", "otf", "ttc")) file.substring(0, dot) else file
-    }
-
-    /** Matches `name` against a pattern where `*` matches any sequence and `?` one character. */
-    fun wildcard(pattern: String, name: String): Boolean {
-        val expression = pattern.map { character ->
-            when (character) {
-                '*' -> ".*"
-                '?' -> "."
-                else -> Regex.escape(character.toString())
-            }
-        }.joinToString("")
-        return Regex(expression).matches(name)
-    }
-
     @Composable
     fun RoleEditor(original: Role?, existing: Set<String>, fonts: List<LibraryFont>, onSave: (Role) -> Unit, onDelete: () -> Unit, onDismiss: () -> Unit) {
-        var name by remember { mutableStateOf(original?.name.orEmpty()) }
-        var faces by remember { mutableStateOf(original?.faces.orEmpty()) }
-        var axes by remember { mutableStateOf(original?.axes.orEmpty()) }
+        var name by rememberSaveable { mutableStateOf(original?.name.orEmpty()) }
+        var faces by rememberSaveable(stateSaver = FACES_SAVER) { mutableStateOf(original?.faces.orEmpty()) }
+        var axes by rememberSaveable(stateSaver = AXES_SAVER) { mutableStateOf(original?.axes.orEmpty()) }
         var confirm by rememberSaveable { mutableStateOf(false) }
         val valid = name.isNotBlank() && name.trim().length <= Config.MAX_NAME_LENGTH && name.trim() !in existing && faces.isNotEmpty()
         Widgets.Editor(stringResource(if (original == null) R.string.role_new else R.string.role_edit), valid, { onSave(Role(name.trim(), faces, axes)) }, onDismiss) {
@@ -363,11 +360,11 @@ object CustomizeScreen {
 
     @Composable
     fun RuleEditor(original: Rule?, roles: List<String>, onSave: (Rule) -> Unit, onDelete: () -> Unit, onDismiss: () -> Unit) {
-        var kind by remember { mutableStateOf(original?.match?.key ?: Matcher.FAMILY) }
-        var pattern by remember { mutableStateOf(original?.match?.pattern.orEmpty()) }
-        var prepend by remember { mutableStateOf(original?.action is Action.Prepend) }
-        var role by remember { mutableStateOf((original?.action as? Action.Replace)?.role ?: roles.firstOrNull()) }
-        var entries by remember { mutableStateOf((original?.action as? Action.Prepend)?.entries ?: roles.take(1).map { FallbackEntry(it) }) }
+        var kind by rememberSaveable { mutableStateOf(original?.match?.key ?: Matcher.FAMILY) }
+        var pattern by rememberSaveable { mutableStateOf(original?.match?.pattern.orEmpty()) }
+        var prepend by rememberSaveable { mutableStateOf(original?.action is Action.Prepend) }
+        var role by rememberSaveable { mutableStateOf((original?.action as? Action.Replace)?.role ?: roles.firstOrNull()) }
+        var entries by rememberSaveable(stateSaver = ENTRIES_SAVER) { mutableStateOf((original?.action as? Action.Prepend)?.entries ?: roles.take(1).map { FallbackEntry(it) }) }
         // Only language rules can insert fallback families.
         val inserting = prepend && kind == Matcher.LANGUAGE
         val action: Action? = if (inserting) entries.takeIf { it.isNotEmpty() }?.let { Action.Prepend(it) } else role?.let { Action.Replace(it) }
@@ -446,8 +443,9 @@ object CustomizeScreen {
      */
     @Composable
     fun Assign(family: String, config: Config, fonts: List<LibraryFont>, onAssign: ((Config) -> Config) -> Unit, onDismiss: () -> Unit) {
-        var role by remember { mutableStateOf<String?>(null) }
-        var font by remember { mutableStateOf<LibraryFont?>(null) }
+        var role by rememberSaveable { mutableStateOf<String?>(null) }
+        var fontId by rememberSaveable { mutableStateOf<String?>(null) }
+        val font = fonts.firstOrNull { it.id == fontId }
         AlertDialog(
             onDismissRequest = onDismiss,
             title = { Text(stringResource(R.string.assign_title, family)) },
@@ -456,10 +454,10 @@ object CustomizeScreen {
                     Text(stringResource(R.string.assign_help))
                     Widgets.Dropdown(stringResource(R.string.assign_role), config.roles.map { it.name }, role, { it }, {
                         role = it
-                        font = null
+                        fontId = null
                     })
                     Widgets.Dropdown(stringResource(R.string.assign_font), fonts, font, { it.label }, {
-                        font = it
+                        fontId = it.id
                         role = null
                     })
                 }
