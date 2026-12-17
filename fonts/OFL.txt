@@ -1,4 +1,4 @@
-Nercone Sans / Serif / Mono CJK NF (bundled in fonts/ of this module)
+Nercone Sans / Serif / Mono CJK NF 6.0.0 (bundled in fonts/ of this repository)
 
 Copyright 2016 The Inter Project Authors
 (c) 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'.
