@@ -113,8 +113,8 @@ android {
         applicationId = "dev.nercone.typefacedroplet"
         minSdk = 33
         targetSdk = 37
-        versionCode = 30000
-        versionName = "3.0.0"
+        versionCode = 40000
+        versionName = "4.0.0"
     }
 
     buildTypes {

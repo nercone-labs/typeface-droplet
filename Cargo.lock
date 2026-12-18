@@ -10,7 +10,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "android"
-version = "3.0.0"
+version = "4.0.0"
 dependencies = [
  "rustix",
 ]
@@ -23,7 +23,7 @@ checksum = "6c7a9e344b352bef7873e51ff425c2f90d5aa2a252db2b84289c93ff30beb3d7"
 
 [[package]]
 name = "archive"
-version = "3.0.0"
+version = "4.0.0"
 dependencies = [
  "miniz_oxide",
 ]
@@ -134,7 +134,7 @@ dependencies = [
 
 [[package]]
 name = "fontxml"
-version = "3.0.0"
+version = "4.0.0"
 dependencies = [
  "quick-xml",
 ]
@@ -189,7 +189,7 @@ dependencies = [
 
 [[package]]
 name = "mount"
-version = "3.0.0"
+version = "4.0.0"
 dependencies = [
  "rustix",
 ]
@@ -279,7 +279,7 @@ dependencies = [
 
 [[package]]
 name = "sfnt"
-version = "3.0.0"
+version = "4.0.0"
 
 [[package]]
 name = "sha2"
@@ -305,7 +305,7 @@ dependencies = [
 
 [[package]]
 name = "typeface-droplet"
-version = "3.0.0"
+version = "4.0.0"
 dependencies = [
  "android",
  "archive",
