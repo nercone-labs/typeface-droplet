@@ -2,23 +2,23 @@ package dev.nercone.typefacedroplet
 
 import android.content.Context
 import android.net.Uri
-import dev.nercone.typefacedroplet.config.ConfigRepository
-import dev.nercone.typefacedroplet.config.Selection
+import dev.nercone.typefacedroplet.config.Migration
 import dev.nercone.typefacedroplet.config.Settings
 import dev.nercone.typefacedroplet.config.Slot
-import dev.nercone.typefacedroplet.engine.ApplyReport
-import dev.nercone.typefacedroplet.engine.BootHook
-import dev.nercone.typefacedroplet.engine.Config
+import dev.nercone.typefacedroplet.engine.AfterBootReport
+import dev.nercone.typefacedroplet.engine.AppliedReport
 import dev.nercone.typefacedroplet.engine.Engine
-import dev.nercone.typefacedroplet.engine.EngineException
 import dev.nercone.typefacedroplet.engine.EngineResult
 import dev.nercone.typefacedroplet.engine.FamilyInfo
-import dev.nercone.typefacedroplet.engine.LogLine
+import dev.nercone.typefacedroplet.engine.ImportReport
 import dev.nercone.typefacedroplet.engine.RevertReport
+import dev.nercone.typefacedroplet.engine.SettingsReport
 import dev.nercone.typefacedroplet.engine.SoftRestartReport
-import dev.nercone.typefacedroplet.engine.StatusReport
-import dev.nercone.typefacedroplet.library.FontLibrary
-import dev.nercone.typefacedroplet.library.LibraryFont
+import dev.nercone.typefacedroplet.engine.StateReport
+import dev.nercone.typefacedroplet.engine.UninstallReport
+import dev.nercone.typefacedroplet.engine.VersionReport
+import dev.nercone.typefacedroplet.engine.WorkspaceReport
+import dev.nercone.typefacedroplet.library.FontPreviews
 import dev.nercone.typefacedroplet.privilege.Privilege
 import dev.nercone.typefacedroplet.privilege.PrivilegeChoice
 import dev.nercone.typefacedroplet.privilege.PrivilegeException
@@ -26,138 +26,70 @@ import dev.nercone.typefacedroplet.privilege.PrivilegeSelection
 import dev.nercone.typefacedroplet.privilege.PrivilegeSelector
 import dev.nercone.typefacedroplet.privilege.RootPrivilege
 import dev.nercone.typefacedroplet.privilege.ShizukuPrivilege
+import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
-import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
- * The application: the engine, the font library, the configuration, the settings and the
- * privileges, with the operations the user interface and the boot worker share.
+ * The application: the engine and the privileges that run it, with the operations the user
+ * interface and the workers share. The engine keeps the configuration, the library and the
+ * settings; `workspace` is the last of them it reported, which every command that changes them
+ * returns.
  *
  * Operations that change the system are serialized (`operations`), and once the engine was
  * started they run to their end even when their caller is cancelled: the engine cannot be
- * stopped half-way, so what it did must be recorded (the settings, the copy of what was applied,
- * the boot hook). Edits of the configuration and the settings are serialized too (`edits`), so
- * that an edit never starts from values another edit is about to replace.
+ * stopped half-way, and what it reports must still be shown. Edits are serialized too (`edits`),
+ * so that the reports reach `workspace` in the order the engine made them.
  */
-class Droplet(context: Context) {
+class Droplet(val context: Context) {
     val engine = Engine(context)
-    val library = FontLibrary(context, engine)
-    val configs = ConfigRepository(context)
     val settings = Settings(context)
+    val migration = Migration(context, settings.preferences)
     val shizuku = ShizukuPrivilege(context)
     val selector = PrivilegeSelector(shizuku, RootPrivilege())
+    val previews = FontPreviews(context) { font, directory -> File(engine.exportFont(privilege(), font.id, directory).value.path) }
     val operations = Mutex()
     val edits = Mutex()
-    private val initialization = Mutex()
-    private var initialized = false
+    private val migrating = Mutex()
+    private val state = MutableStateFlow<WorkspaceReport?>(null)
+    val workspace: StateFlow<WorkspaceReport?> = state
 
-    init {
-        // A configuration of an earlier version, which had no font selection, counts as edited
-        // by hand, so that choosing a font never discards rules the user wrote. Decided before
-        // anything else can write the settings.
-        if (!settings.preferences.contains(Settings.CUSTOMIZED)) settings.update { it.copy(customized = configs.file.exists()) }
+    /** Makes `report` the workspace shown, and lets go of the previews of fonts it no longer has. */
+    suspend fun publish(report: WorkspaceReport) {
+        state.value = report
+        previews.retain(report.fonts)
     }
 
     /**
-     * The outcome of an application: the engine report with the log, and the boot hook if it was
-     * installed or removed, or why that failed (`hookFailure`).
+     * Hands the files of an earlier version of this application to the engine, if there are any,
+     * before anything else reads the workspace: a reading creates a configuration, after which
+     * the engine takes nothing over. The files are deleted once the engine has them.
      */
-    data class Applied(val report: ApplyReport, val log: List<LogLine>, val hook: BootHook?, val hookFailure: String?)
-
-    /**
-     * Loads the library and the configuration, creating the recommended configuration on first
-     * use (or when the stored one cannot be read, see `ConfigRepository.load`). Once it has
-     * succeeded it does nothing; after a failure the next call tries again.
-     */
-    suspend fun initialize() = initialization.withLock {
-        if (initialized) return@withLock
-        // A bundled font replaced by a new release of itself has a new id: the configuration and
-        // the names the user wrote follow it, instead of naming a font the library no longer has.
-        // The copy applied last is left as it is: the engine finds its installed copy by the id.
-        // The library stores its new list only after the configuration was stored, so that an
-        // attempt that fails or a process that dies in between finds the same ids again; every
-        // step until then gives the same result when it is repeated.
-        val renewed = library.load()
-        if (renewed.isNotEmpty()) settings.update { values -> values.copy(names = values.names.mapKeys { (id, _) -> renewed[id] ?: id }) }
-        val stored = configs.load()
-        if (stored == null) {
-            configs.save(recommended())
-            settings.update { it.copy(customized = false) }
-        } else {
-            // Written only when the library, a renewed font or the names changed it, not at every start.
-            val synchronized = ConfigRepository.name(ConfigRepository.synchronize(stored.replaceFonts(renewed), library.fonts.value), settings.values.value.names)
-            if (synchronized != stored) configs.save(synchronized)
-        }
-        if (renewed.isNotEmpty()) library.store()
-        initialized = true
-    }
-
-    /** The recommended configuration (the behavior of TypeFace Magic) with the bundled fonts. */
-    suspend fun recommended(): Config = compose(Selection.recommended(library.fonts.value), null)
-
-    /**
-     * The configuration the recommended rules make of `selection`. Components, restart targets
-     * and the other options are taken from `base` when there is one. Fonts are named as the
-     * user named them, or else as the recommended configuration names them.
-     */
-    suspend fun compose(selection: Selection, base: Config?): Config {
-        val names = settings.values.value.names
-        val fonts = ConfigRepository.synchronize(base ?: Config(), library.fonts.value).let { config ->
-            config.copy(fonts = config.fonts.map { it.copy(rename = names[it.id]) })
-        }
-        val preset = engine.preset(selection.preset(fonts)).value
-        val composed = if (base == null) preset else preset.copy(
-            components = base.components,
-            restart = base.restart,
-            guardSeconds = base.guardSeconds,
-            allowUnknownVersions = base.allowUnknownVersions,
-        )
-        return ConfigRepository.synchronize(composed, library.fonts.value).let { config ->
-            config.copy(fonts = config.fonts.map { entry -> entry.copy(rename = preset.font(entry.id)?.rename ?: names[entry.id]) })
+    suspend fun migrate(privilege: Privilege) = migrating.withLock {
+        if (!withContext(Dispatchers.IO) { migration.pending() }) return@withLock
+        withContext(NonCancellable) {
+            withContext(Dispatchers.IO) { migration.prepare() }
+            engine.migrate(privilege, migration.directory)
+            withContext(Dispatchers.IO) { migration.finish() }
         }
     }
 
-    /** Sets the family name written into a font, or `null` for the name the configuration gives it. */
-    suspend fun rename(id: String, name: String?) = edits.withLock {
-        settings.update { it.copy(names = if (name == null) it.names - id else it.names + (id to name)) }
-        configs.update { config ->
-            if (settings.values.value.customized) {
-                config.copy(fonts = config.fonts.map { if (it.id == id) it.copy(rename = name) else it })
-            } else {
-                compose(Selection.of(config, library.fonts.value), config)
-            }
-        }
+    /** Everything the screens show, read with `privilege` that the caller already selected. */
+    suspend fun state(privilege: Privilege): EngineResult<StateReport> {
+        migrate(privilege)
+        val result = edits.withLock { engine.state(privilege) }
+        publish(result.value.workspace)
+        return result
     }
 
-    fun selection(): Selection = configs.config.value?.let { Selection.of(it, library.fonts.value) } ?: Selection()
-
-    /** Puts `font` (or nothing) into `slot`. */
-    suspend fun select(slot: Slot, font: String?) = edits.withLock {
-        configs.update { config ->
-            val fonts = library.fonts.value
-            val selection = Selection.of(config, fonts).with(slot, font)
-            if (settings.values.value.customized) selection.applyTo(config, fonts) else compose(selection, config)
-        }
-    }
-
-    /** Edits roles and rules by hand: from now on, choosing fonts only changes the faces of the roles. */
-    suspend fun customize(transform: (Config) -> Config) = edits.withLock {
-        settings.update { it.copy(customized = true) }
-        configs.update { transform(it) }
-    }
-
-    /** Changes options that do not touch roles and rules. */
-    suspend fun configure(transform: (Config) -> Config) = edits.withLock { configs.update { transform(it) } }
-
-    /** Returns to the recommended configuration with the bundled fonts. */
-    suspend fun reset() = edits.withLock {
-        configs.save(recommended())
-        settings.update { it.copy(customized = false) }
-    }
+    suspend fun version(): EngineResult<VersionReport> = engine.version()
 
     /**
      * Chooses the privilege. With `interactive`, a missing permission is asked for while the
@@ -175,132 +107,131 @@ class Droplet(context: Context) {
     /** Whether the privilege choice may use Shizuku, and a Shizuku binder may arrive. */
     fun awaitsShizuku(): Boolean = settings.values.value.privilege != PrivilegeChoice.ROOT && shizuku.mayStart()
 
+    /**
+     * Waits for a privilege when a worker starts before it: Shizuku may start after this
+     * application. It is waited for only when nothing else can run the engine now, so that a
+     * privilege that is available at once is not kept waiting for one that may never start.
+     */
+    suspend fun awaitPrivilege() {
+        if (awaitsShizuku() && selectPrivilege().privilege == null) shizuku.awaitBinder(BINDER_TIMEOUT_MILLIS)
+    }
+
     suspend fun privilege(): Privilege = selectPrivilege().privilege ?: throw PrivilegeException("no privilege can run the engine as root")
 
-    /** The state of the system, read with `privilege` that the caller already selected. */
-    suspend fun status(privilege: Privilege): EngineResult<StatusReport> = engine.status(privilege)
-
-    /** The font families of the system documents, read with `privilege` that the caller already selected. */
+    /** The font families of the system documents, each with the rule of the configuration being edited that matches it. */
     suspend fun families(privilege: Privilege): EngineResult<List<FamilyInfo>> = engine.families(privilege)
 
+    /** Applies the configuration being edited; the engine installs or removes the boot hook after it, as the settings say. */
+    suspend fun apply(): EngineResult<AppliedReport> = system { engine.apply(it) }
+
     /**
-     * Applies the stored configuration, with `privilege` or else the privilege selected now.
-     * With `boot`, the configuration applied last is applied again instead, as the boot hook
-     * does: changes the user has not applied yet stay unapplied (where an earlier version kept no
-     * copy, the stored one is applied and kept from then on); and the engine refuses if its
-     * guard tripped. The copy is kept as soon as the engine has applied it. Then the boot
-     * hook is installed (with a fresh copy of the engine) or removed, as the settings say; a
-     * failure of that does not undo the application, and is reported with it.
+     * Applies the configuration applied last after a boot, unless the engine finds it applied
+     * already (by the boot hook or its service), nothing applied, or applying after a boot turned
+     * off. The files of an earlier version are taken over first, with the choices they hold.
      */
-    suspend fun apply(boot: Boolean, privilege: Privilege? = null): Applied = operations.withLock {
-        initialize()
-        val stored = configs.config.value ?: throw EngineException("config", "there is no configuration", emptyList())
-        val kept = if (boot) configs.loadApplied() else null
-        val config = kept ?: stored
-        // The sources of the bundled fonts move with every update of the application.
-        val applying = ConfigRepository.relocate(config, library.fonts.value)
-        val runner = privilege ?: privilege()
-        withContext(NonCancellable) {
-            val result = engine.apply(runner, applying, boot)
-            // Kept before anything else, so that a process that dies later never applies an
-            // earlier copy after the next boot. A boot keeps the copy only when there was none
-            // (an earlier version kept none): it applied the copy otherwise.
-            if (kept == null) {
-                try {
-                    configs.saveApplied(applying)
-                } catch (error: IOException) {
-                    throw IOException("the fonts were applied, but the copy that is applied again after a boot could not be kept: ${error.message}", error)
+    suspend fun applyAfterBoot(): EngineResult<AfterBootReport> = system { engine.afterBoot(it) }
+
+    suspend fun revert(): EngineResult<RevertReport> = system { engine.revert(it) }
+
+    suspend fun softRestart(): EngineResult<SoftRestartReport> = system { engine.softRestart(it) }
+
+    /**
+     * Restores the device as it was before this application was used and removes everything the
+     * engine keeps outside the application (its store, the boot hook and its service), before the
+     * application itself is uninstalled; what the application keeps the system removes with it.
+     */
+    suspend fun uninstall(): EngineResult<UninstallReport> = system(migrating = false) { privilege ->
+        val result = engine.uninstall(privilege)
+        state.value = null
+        withContext(Dispatchers.IO) { previews.directory.deleteRecursively() }
+        result
+    }
+
+    /** After an update: the files of the earlier version are taken over, and the boot hook gets the engine of this one. */
+    suspend fun updated(): EngineResult<StateReport> = system { privilege ->
+        val state = state(privilege)
+        if (state.value.workspace.settings.bootHook && state.value.status.hook.installed) engine.installHook(privilege)
+        state
+    }
+
+    /** Turns the boot hook on or off: the engine installs or removes it at once. */
+    suspend fun setBootHook(enabled: Boolean): EngineResult<SettingsReport> = system { privilege ->
+        val result = engine.setBootHook(privilege, enabled)
+        state.value?.let { state.value = it.copy(settings = result.value.settings) }
+        result
+    }
+
+    suspend fun setApplyAfterBoot(enabled: Boolean): EngineResult<SettingsReport> = edit { privilege ->
+        val result = engine.setApplyAfterBoot(privilege, enabled)
+        state.value?.let { state.value = it.copy(settings = result.value.settings) }
+        result
+    }
+
+    /**
+     * Imports the font of `uri`. The engine reads files, not content: the font is copied into the
+     * cache directory first, where the privileged engine can read it, and the copy is deleted
+     * once the engine has its own.
+     */
+    suspend fun importFont(uri: Uri, name: String): ImportReport {
+        val privilege = privilege()
+        migrate(privilege)
+        val file = withContext(Dispatchers.IO) { File.createTempFile("import-", ".font", File(context.cacheDir, IMPORTS).apply { mkdirs() }) }
+        try {
+            withContext(Dispatchers.IO) {
+                val input = context.contentResolver.openInputStream(uri) ?: throw IOException("cannot open $uri")
+                input.use { stream -> FileOutputStream(file).use { stream.copyTo(it, BUFFER_SIZE) } }
+            }
+            return edits.withLock {
+                withContext(NonCancellable) {
+                    val result = engine.importFont(privilege, file, name).value
+                    publish(result.workspace)
+                    result
                 }
             }
-            if (!boot) {
-                // The digest of the configuration as stored, which the screens compare with: the
-                // one applied differs only in the sources of the fonts. A boot applies what was
-                // applied before, which changes nothing the screens compare.
-                settings.update { it.copy(applied = true, appliedDigest = config.digest()) }
-            }
-            var hook: BootHook? = null
-            var hookLog: List<LogLine> = emptyList()
-            var hookFailure: String? = null
-            try {
-                val synchronized = synchronizeHook(runner)
-                hook = synchronized.value
-                hookLog = synchronized.log
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                hookFailure = error.message ?: error.toString()
-                hookLog = (error as? EngineException)?.log.orEmpty()
-            }
-            Applied(result.value, result.log + hookLog, hook, hookFailure)
+        } finally {
+            withContext(NonCancellable + Dispatchers.IO) { file.delete() }
         }
     }
 
-    /** Installs or removes the boot hook as the settings say. */
-    suspend fun synchronizeHook(privilege: Privilege): EngineResult<BootHook> =
-        if (settings.values.value.bootHook) engine.installHook(privilege) else engine.removeHook(privilege)
+    suspend fun removeFont(id: String) = workspaceEdit { engine.removeFont(it, id) }
 
-    suspend fun setBootHook(enabled: Boolean): EngineResult<BootHook> = operations.withLock {
-        settings.update { it.copy(bootHook = enabled) }
+    suspend fun rename(id: String, name: String?) = workspaceEdit { engine.renameFont(it, id, name) }
+
+    suspend fun select(slot: Slot, font: String?) = workspaceEdit { engine.select(it, slot, font) }
+
+    suspend fun reset() = workspaceEdit { engine.reset(it) }
+
+    /** Runs an engine command that edits the workspace, and shows what it reports. */
+    suspend fun workspaceEdit(command: suspend (Privilege) -> EngineResult<WorkspaceReport>): EngineResult<WorkspaceReport> = edit { privilege ->
+        val result = command(privilege)
+        publish(result.value)
+        result
+    }
+
+    /** Runs `block`, an edit that changes no system state, with the privilege, after the edits before it. */
+    private suspend fun <T> edit(block: suspend (Privilege) -> T): T {
         val privilege = privilege()
-        withContext(NonCancellable) { synchronizeHook(privilege) }
+        migrate(privilege)
+        return edits.withLock { withContext(NonCancellable) { block(privilege) } }
     }
 
     /**
-     * Applies the configuration after a boot, unless it is applied already (by the boot hook)
-     * or the user has restored the original fonts. Returns `null` when nothing had to be done.
-     * The privilege is selected once, for the reading and the application.
+     * Runs `block`, an operation on the system, with the privilege, alone and to its end. The
+     * files of an earlier version are taken over first (`migrate`): an operation may read the
+     * workspace. Uninstalling, which removes the store, does without (`migrating` false).
      */
-    suspend fun applyAfterBoot(): Applied? {
-        if (!settings.values.value.applied) return null
-        val privilege = privilege()
-        if (status(privilege).value.applied) return null
-        return apply(boot = true, privilege = privilege)
-    }
-
-    /**
-     * Restores the original fonts. The engine forgets the saved configuration first, so even
-     * when a later step fails, the fonts are not applied again after the next boot.
-     */
-    suspend fun revert(): EngineResult<RevertReport> = operations.withLock {
+    private suspend fun <T> system(migrating: Boolean = true, block: suspend (Privilege) -> T): T = operations.withLock {
         val privilege = privilege()
         withContext(NonCancellable) {
-            try {
-                engine.revert(privilege)
-            } finally {
-                settings.update { it.copy(applied = false, appliedDigest = null) }
-            }
+            if (migrating) migrate(privilege)
+            block(privilege)
         }
     }
 
-    suspend fun softRestart(): EngineResult<SoftRestartReport> = operations.withLock {
-        val privilege = privilege()
-        val seconds = configs.config.value?.guardSeconds ?: Config().guardSeconds
-        withContext(NonCancellable) { engine.softRestart(privilege, seconds) }
-    }
-
-    /** Imports a font into the library; `known` tells that the library had it already. */
-    data class Imported(val font: LibraryFont, val known: Boolean)
-
-    /**
-     * Imports the font of `uri` into the library. The library is loaded first: an import into a
-     * library not loaded yet would store a list without the fonts imported before.
-     */
-    suspend fun importFont(uri: Uri, name: String): Imported {
-        initialize()
-        val before = library.fonts.value.map { it.id }.toSet()
-        val font = library.import(uri, name)
-        edits.withLock { configs.update { ConfigRepository.synchronize(it, library.fonts.value) } }
-        return Imported(font, font.id in before)
-    }
-
-    /** Removes an imported font that no role uses; a font a role uses is refused. */
-    suspend fun removeFont(id: String) {
-        initialize()
-        edits.withLock {
-            val config = configs.config.value ?: throw IllegalStateException("there is no configuration")
-            if (config.roles.any { role -> role.faces.any { it.font == id } }) throw IllegalStateException("a role uses the font")
-            library.remove(id)
-            configs.update { ConfigRepository.synchronize(it, library.fonts.value) }
-        }
+    companion object {
+        /** The directory of the cache where fonts to import are copied for the engine. */
+        const val IMPORTS = "imports"
+        const val BUFFER_SIZE = 256 * 1024
+        const val BINDER_TIMEOUT_MILLIS = 120_000L
     }
 }

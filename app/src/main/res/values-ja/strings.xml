@@ -240,13 +240,13 @@
     <string name="settings_unknown_versions">未知の文書バージョンを受け入れる</string>
     <string name="settings_unknown_versions_help">このバージョンが知らない新しいバージョンのフォント構成でも生成します。</string>
     <string name="settings_about">情報</string>
-    <string name="settings_version">バージョン %1$s</string>
+    <string name="settings_version">バージョン %1$s、エンジン %2$s</string>
     <string name="settings_store_title">インストールしたフォント</string>
     <string name="settings_store">エンジンは、インストールしたフォントと起動時に適用する構成を %1$s に保存します。</string>
     <string name="settings_source_title">ソースコード</string>
     <string name="settings_license_title">同梱フォント</string>
     <string name="settings_fonts_license">Nercone Sans・Serif・Mono CJK NF(SIL Open Font License 1.1)</string>
-    <string name="settings_uninstall">root マネージャによる起動時の適用を使っている状態で TypeFace Droplet をアンインストールすると、次回の起動では元のフォントが使われ、起動完了後にエンジンが無効化したコンポーネントを元に戻し、自身のファイルを削除します。それ以外の場合は、コンポーネントを元に戻すため、アンインストールの前に元のフォントに戻してください。</string>
+    <string name="settings_uninstall">ここから TypeFace Droplet をアンインストールすると、システムがアプリを削除する前に、エンジンが元のフォントに戻し、無効化したコンポーネントを再び有効にし、自身のファイルとブートスクリプトを削除します。他の方法でアンインストールした場合は、その常駐プロセスがすぐに、または次回の起動時に同じことを行います。ブートスクリプトがなくても同じです(エンジンがファイルを保持している間は、そのための掃除用スクリプトが置かれます)。</string>
 
     <string name="back">戻る</string>
     <string name="none">なし</string>
@@ -302,4 +302,12 @@
     <plurals name="restart_count">
         <item quantity="other">再起動の対象 %1$d 件</item>
     </plurals>
+    <string name="uninstall">アンインストール</string>
+    <string name="uninstall_help">デバイスを TypeFace Droplet を使う前の状態に戻してから、アンインストールします</string>
+    <string name="uninstall_title">TypeFace Droplet をアンインストールしますか？</string>
+    <string name="uninstall_text">元のフォントに戻し、フォントの適用中に無効化したコンポーネントを再び有効にして、インポートしたフォント、構成、ブートスクリプトを削除します。この操作は元に戻せません。その後、システムがアプリのアンインストールを確認します。</string>
+    <string name="uninstall_confirm">元に戻してアンインストール</string>
+    <string name="operation_uninstalling">デバイスを元に戻しています</string>
+    <string name="outcome_uninstalled">デバイスを元に戻しました</string>
+    <string name="outcome_uninstalled_text">TypeFace Droplet による変更をすべて元に戻しました。アプリを残す場合は、同梱フォントの状態から始まります。</string>
 </resources>

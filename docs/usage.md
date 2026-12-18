@@ -83,8 +83,8 @@ returns to Home.
   while the fonts are applied and enabled again when they are restored.
 - **Advanced**: reset to the recommended configuration, and whether to accept font configuration
   files of Android versions newer than this one knows.
-- **About**: the version, where the engine keeps its files, the license of the bundled fonts, and
-  what to do before uninstalling.
+- **About**: the versions of the app and of its engine, where the engine keeps its files, the
+  license of the bundled fonts, and **Uninstall** (below).
 
 ## The guard
 
@@ -96,24 +96,50 @@ says that the guard restored the original fonts.
 
 ## Updates of the app
 
-Updating the app keeps your library, your configuration and the applied fonts. When an update brings
-a new release of the bundled fonts, your choices move to the new release, and **Changes not applied
-yet** offers it; until you apply it, the fonts applied before stay, also after a reboot.
+Updating the app keeps your library, your configuration and the applied fonts. The first time an
+updated app runs (or right after the update, in the background), the engine takes over what the
+app of version 3.0 or earlier kept in its own files: the imported fonts, the configuration, the
+family names and the settings move into `/data/adb/typeface-droplet/`, and the app's copies are
+deleted only once the engine has them. When an update brings a new release of the bundled fonts,
+your choices move to the new release, and **Changes not applied yet** offers it; until you apply
+it, the fonts applied before stay, also after a reboot.
 
 Nothing of the app is backed up or moved to a new device. On a new device, choose and apply the fonts
 again.
 
+## The command line
+
+Every operation of the app can be run from a root shell; see [cli.md](cli.md).
+
 ## Where the files are
 
-The engine keeps everything in `/data/adb/typeface-droplet/`: the installed fonts, the generated
-font configuration files, the configuration applied last (which the boot hook applies), its state,
-its log (`droplet.log`) and the copy of the engine that the boot hook runs. The boot hook is
-`typeface-droplet.sh` in `/data/adb/post-fs-data.d` (Magisk) or `/data/adb/post-mount.d` (KernelSU,
-APatch).
+The engine keeps everything in `/data/adb/typeface-droplet/`: your library (`library/` and
+`library.json`), the configuration you edit (`draft.json`), the settings (`settings.json`), the
+installed fonts, the generated font configuration files, the configuration applied last (which the
+boot hook applies), its state, its log (`droplet.log`) and the copy of the engine that the boot hook
+runs. The app itself keeps only the privilege you chose and whether it asked for notifications.
+
+With the boot hook on, the root manager runs two scripts: `typeface-droplet.sh` in
+`/data/adb/post-fs-data.d` (Magisk) or `/data/adb/post-mount.d` (KernelSU, APatch), which applies
+the fonts while the system starts, and `typeface-droplet.sh` in `/data/adb/service.d`, which starts
+a small process that waits, asleep, for the app to be uninstalled (below). If the root manager had
+none of these directories, the engine creates them and removes them again when it removes itself.
 
 ## Uninstalling
 
-Tap **Restore** before uninstalling, so that the original fonts are back and the disabled
-components are enabled again. If you uninstall without it, the boot hook notices at the next boot,
-applies nothing, and once the system has started and the package manager confirms that the app is
-gone, restores the components and removes the hook and `/data/adb/typeface-droplet/`.
+Use **Settings → About → Uninstall**. It asks first; then the engine restores the original
+fonts, enables the components it disabled again, restarts what showed the fonts, removes the boot
+scripts and the directories it created, and deletes `/data/adb/typeface-droplet/`; then the system
+asks whether to uninstall the app. From a shell, `typeface-droplet uninstall` does the same, without
+removing the app.
+
+If you uninstall the app another way while the boot hook is on, its process notices that the app
+is gone and does the same at once; if it is not running, the next boot does. Without the boot hook,
+the next boot does it all the same: while the engine keeps anything on the device (its directory
+is made the first time the app reads the device as root), a cleanup script
+(`/data/adb/service.d/typeface-droplet-cleanup.sh`) stays, which does nothing but wait until the
+system has started, ask the package manager whether the app is still installed, and, when it is
+gone, restore the device as above and remove itself. It applies no fonts. It is put back after the
+next command of the engine if you delete it; **Uninstall** removes it with everything else. The
+fonts are never written to the system partition, so a reboot alone always shows the original fonts
+again.

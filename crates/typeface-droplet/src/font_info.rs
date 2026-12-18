@@ -1,7 +1,7 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sfnt::{FVARTable, FontFile, HeadTable, NameRecord, NameTable, OS2Table, Outline, SFNTError, TableDirectory, Tag, VariationAxis};
 use sha2::{Digest, Sha256};
 
@@ -79,7 +79,7 @@ impl Seek for SourceReader {
 }
 
 /// A variation axis, as shown to users.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AxisInfo {
     pub tag: String,
@@ -90,7 +90,7 @@ pub struct AxisInfo {
 }
 
 /// The description of one face of a font file.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FaceInfo {
     pub index: u32,
@@ -181,7 +181,7 @@ impl FaceInfo {
 }
 
 /// The description of a font file.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FontInfo {
     /// `ttf`, `otf` or `ttc`.

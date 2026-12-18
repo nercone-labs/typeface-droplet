@@ -2,8 +2,8 @@
 
 ## Applying a configuration
 
-`typeface-droplet apply <config.json>` runs these steps, under the lock of the store
-(`Engine::begin` takes it once per command):
+`typeface-droplet apply` applies the configuration being edited (`draft.json`, see "The workspace") and
+runs these steps, under the lock of the store (`Engine::begin` takes it once per command):
 
 1. **Root and capabilities.** The engine must run as uid 0 with every capability in
    `RootAccess::CAPABILITIES`. Running as uid 0 does not imply them: Magisk's "Restrict" policy
@@ -108,31 +108,150 @@ every boot, and removes the generated documents when it sees a crash.
 
 ## The boot hook
 
-`hook install --package <package>` copies the engine to `bin/typeface-droplet` and writes the
-boot script. The script runs `typeface-droplet boot --package <package>`, which applies the saved
-configuration before zygote starts (`ApplyMode::EarlyBoot`: there is no font service to reload and
-no component or process to change; the framework reads the documents when it starts).
+`hook install` copies the engine to `bin/typeface-droplet` and writes two scripts for every
+installed root manager. `apply` and `settings set boot-hook` install or remove the hook as the
+settings say, so the application never runs `hook` itself.
 
-- **Magisk runs `post-fs-data.d`** before it mounts its modules; KernelSU and APatch also run
+- **The early script** (`post-fs-data.d` or `post-mount.d`) runs `typeface-droplet boot`, which
+  applies the saved configuration before zygote starts (`ApplyMode::EarlyBoot`: there is no font
+  service to reload and no component or process to change; the framework reads the documents when
+  it starts). Magisk runs `post-fs-data.d` before it mounts its modules; KernelSU and APatch also run
   `post-mount.d`, after they mount theirs, which is used there so that a module's fonts are seen.
+- **The service script** (`service.d`) starts `typeface-droplet service` in the background. It
+  applies the configuration after the boot when the early script could not (`after-boot`), then
+  sleeps on an inotify watch of `/data/system/packages.list` until the package manager rewrites
+  it; when the application is gone it restores the device (`uninstall`). One service runs at a
+  time: it holds an exclusive lock on `service.lock`, whose content is its process ID (`Service`).
+  It ends when the application is uninstalled and when its script is removed. Installing the hook
+  stops a service that runs an earlier copy of the engine and starts the new one at once, so it
+  works without a reboot, and waits up to three seconds for it to hold its lock, so that the hook
+  it reports shows the service.
 - **The hook runs a copy in the store**, not the application's native library directory, whose
   path changes with every update of the application.
 - **Two boot scripts cannot both apply.** `boot` checks "already applied in this boot" again under
   the lock, then applies with `Engine::apply_locked`. `apply_locked` exists because `flock` is per
   open file description: taking the lock a second time in the same process would deadlock. A
   re-entrant lock wrapper was set aside as state for no gain.
-- **When the application is uninstalled**, `boot` finds no installation directory of the package
-  in `/data/app` or on adopted storage (`/mnt/expand/<volume>/app`), and starts a cleanup process
-  (`cleanup`) that waits until the package manager runs and confirms that the package is gone
-  before it removes the hook and the store. A store that is already gone counts as cleaned up.
-  A directory that cannot be read counts as holding the package (`PackageDirectories::contains`),
-  so adopted storage that is not mounted yet never makes the hook give up a configuration. Replay
-  Integrity reads `/data/system/packages.list` instead; either is safe, because both stop only
-  once the package manager confirms the removal.
-- The hook runs in Magisk's `post-fs-data` stage, which pauses the boot for at most 40 seconds,
-  with its scripts capped at 35 (Magisk's developer guide, "Boot Scripts"). Fonts are installed
-  when they are applied by hand, so only a configuration whose installed fonts were removed copies
-  fonts at boot, and may then race zygote.
+- **Directories the engine created are recorded** (`Journal`, `journal.json`). A root manager may
+  lack `service.d` or `post-mount.d` until something uses it; the engine records such a directory
+  before it creates it, so that a crash in between never leaves one the journal does not know, and
+  removes it again at uninstall, only while it is empty (another module may have put scripts there
+  since).
+- The early script runs in Magisk's `post-fs-data` stage, which pauses the boot for at most 40
+  seconds, with its scripts capped at 35 (Magisk's developer guide, "Boot Scripts"). Fonts are
+  installed when they are applied by hand, so only a configuration whose installed fonts were removed
+  copies fonts at boot, and may then race zygote.
+
+### Why a service
+
+Version 3.0 noticed an uninstalled application only at the next boot: the early script found no
+installation directory of the package and started a `cleanup` process that waited for the package
+manager. Until that boot, the generated documents stayed mounted and the components stayed
+disabled, and an uninstall the user did not reboot after left the device changed for days. The
+service notices within seconds. Polling the package manager was set aside for a sleep on inotify,
+which costs nothing while nothing changes; a broadcast receiver in the application cannot work,
+because an application receives nothing about its own removal. The early script still starts
+`cleanup` when the package is gone at boot (the service may not have run: a reboot right after
+the uninstall), and `cleanup` waits until the package manager confirms the removal. A directory
+that cannot be read counts as holding the package (`PackageDirectories::contains`), so adopted
+storage that is not mounted yet never makes the hook give up a configuration.
+
+## Uninstalling
+
+`uninstall` leaves the device as it was before TypeFace Droplet was used, in this order, under the
+lock of the store:
+
+1. The guard is stopped, the generated documents are detached from init's namespace and the font
+   service reloads the originals.
+2. The components disabled while the fonts were applied are enabled again. If one cannot be,
+   nothing else is removed and the command fails: the state that records it stays, and the next
+   attempt (or the next boot) tries again.
+3. The processes of the configuration are restarted, so that they show the original fonts.
+4. The boot scripts are removed, then the directories the journal recorded, then the service is
+   ended (unless it is the process running `uninstall`).
+5. The store is removed. The log stops writing to its file first, keeping its lines for the
+   report: writing a line after the removal would create the store again.
+
+Removing the store before the components were enabled was set aside: a failure would then lose
+the only record of what to enable. The command is idempotent: a store that is already gone leaves
+only the boot scripts to remove.
+
+### The cleanup script
+
+While the engine keeps a store, the device must be restored after the application is uninstalled,
+also without the boot hook (turned off, or never installed: reading the workspace makes the store).
+Android runs nothing of an application when it is removed, so something of the engine's must
+outlive it: `service.d/typeface-droplet-cleanup.sh` (`BootHook::CLEANUP_FILE_NAME`), which runs the
+store's copy of the engine with `cleanup` in the background at the `service` stage. `cleanup` waits
+until the system has started, asks the package manager whether the application is installed, and
+uninstalls when it is not; otherwise it does nothing.
+
+- **Installed after every command** (`Engine::ensure_cleanup`, called by the command line once the
+  command ran, as root): when the store exists and neither the early script of the boot hook nor
+  the cleanup script is installed. One check after every command covers every command that makes
+  the store, including those added later. While another engine process holds the lock of the store,
+  nothing is done: that process's command checks when it ends.
+- **The early script makes it unnecessary** (`boot` restores the device at the next boot as well):
+  installing the hook removes the cleanup script, and removing the hook brings it back at the end of
+  the command. `uninstall` removes it with the boot scripts.
+- **It is not the boot hook**: `BootHook::scripts` does not list it, and `BootHook::cleanup` tells
+  whether it is installed.
+- **A user who deletes it** gets it back after the next command: **Uninstall** is the way to remove
+  everything.
+- **It names the version of the engine** (`# Engine version …`). A script of another version is
+  replaced, with the store's copy of the engine, after the next command of the new version: the
+  copy that runs `cleanup` must read what the running version wrote. Until the new version runs a
+  command, it has written nothing either.
+- **The lock is checked after it is taken**: an `uninstall` that held it may have removed the store
+  with the locked file in it (the file then has no links), and installing then would make the store
+  again after the uninstall.
+- **Not under a restricted root**: nothing could be installed, and every command would warn.
+- **`cleanup` requires both the package directories and the package manager** to find the
+  application gone, as the boot does: the cleanup script runs it at every boot, and one wrong
+  answer of the package manager must not remove the user's configuration.
+
+Rejected: keeping the workspace in the application's own directory so that Android removes it (the
+boot hook and a shell must read the same copy as the application, see
+[application.md](application.md)), and installing the cleanup only when the user turns the hook off
+(the store is made before any hook exists).
+
+## The workspace
+
+The engine keeps what the user edits, so that the application, the boot hook and a shell share one
+copy (see [application.md](application.md), "Why the engine keeps everything"). `Workspace` loads
+and saves it under the lock of the store:
+
+| File | Content |
+| --- | --- |
+| `draft.json` | The configuration being edited (`config.json` is the one applied last, which the boot applies) |
+| `settings.json` | `Settings`: the boot hook, applying after a boot, whether roles and rules were edited by hand, the family names written into fonts, and the digest of the configuration applied last |
+| `library.json`, `library/` | `FontLibrary`: the bundled fonts of the APK, read in place, and the imported fonts as `<sha256>.<format>` |
+
+- **An edit never changes what a boot applies** until the user applies it: `draft.json` is apart
+  from `config.json`.
+- **A configuration that cannot be decoded is moved aside** (`draft.json.<time>.unreadable`) and
+  the recommended one takes its place, instead of being overwritten: a newer version's rules written
+  by hand are kept. A failure to read the file at all may be passing and is an error.
+- **Settings that cannot be decoded are an error**, not the defaults: the defaults may apply fonts
+  after a boot that the user turned off. Fields a newer version wrote are kept and written back.
+- **An edit is refused only for a problem it brings.** `Workspace::edit` validates the configuration
+  before and after; problems that were there before stay allowed, so that one of them never blocks
+  every other edit.
+- **Choosing fonts composes the recommended configuration**, until roles or rules are edited by
+  hand (`customized`); from then on, choosing a font changes only the first face of each style of
+  the roles named after the categories (`Selection::apply_to`).
+- **Fonts are known by the SHA-256 of their bytes**, so the same file is never added twice. An import
+  is copied and synced before it is renamed, so the index never names an empty file after a power
+  loss; when `library.json` is damaged or missing, the imported fonts are found again from their
+  files, whose content is checked against their names.
+- **Bundled fonts of a new release keep the user's choices.** A new release of a bundled font has a
+  new id. When the APK changed (`APKStamp`: path, size and time of change), its fonts are read again,
+  and a font whose content changed under the same asset name is renewed: every use of the earlier id
+  in the configuration and the names moves to the new one. The library is stored last, so a process
+  that ends in between finds the same renewals at the next load, and every step gives the same
+  result when it is repeated. `config.json` is not changed: the engine finds the installed copy by
+  the earlier id, so the fonts applied before the update stay applied after a boot, and the digest
+  shows the new release as a change not applied yet.
 
 ## The parsing crates
 
@@ -190,3 +309,7 @@ larger change to fix safely:
 - `status` run without root fails at reading the state, because `/data/adb` is not readable;
   changing that changes what the command reports.
 - The tmpfs of a skeleton is mounted without `noexec`; it holds only bind-mount targets.
+- Directories of boot scripts that version 3.0 created were not recorded, so `uninstall` leaves
+  them (empty). Only the directories this version creates are removed.
+- The service reports `null` in the hook when it has not taken its lock within three seconds of
+  its start, for example on a very slow device; it still runs, and the next reading shows it.

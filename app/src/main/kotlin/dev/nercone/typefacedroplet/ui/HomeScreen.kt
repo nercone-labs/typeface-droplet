@@ -32,7 +32,7 @@ import dev.nercone.typefacedroplet.config.Selection
 import dev.nercone.typefacedroplet.config.Slot
 import dev.nercone.typefacedroplet.engine.FaceStyle
 import dev.nercone.typefacedroplet.engine.GuardState
-import dev.nercone.typefacedroplet.library.FontLibrary
+import dev.nercone.typefacedroplet.library.FontPreviews
 import dev.nercone.typefacedroplet.library.LibraryFont
 import dev.nercone.typefacedroplet.ui.Notices.notices
 
@@ -59,8 +59,8 @@ object HomeScreen {
     fun Content(data: ScreenData, model: AppViewModel, navigator: DropletApp.Navigator) {
         val state = data.state
         val condition = condition(state)
-        val selection = data.config?.let { Selection.of(it, data.fonts) } ?: Selection()
-        val library = model.droplet.library
+        val selection = data.selection
+        val library = model.droplet.previews
         Widgets.Screen(columnsWidth = 1100.dp) { width ->
             notices(data, model)
             val main: @Composable () -> Unit = {
@@ -89,7 +89,7 @@ object HomeScreen {
 
     /** The verdict: which fonts the system uses, what happens at boot, and the actions. */
     @Composable
-    fun Verdict(condition: Condition, data: ScreenData, selection: Selection, library: FontLibrary, model: AppViewModel) {
+    fun Verdict(condition: Condition, data: ScreenData, selection: Selection, library: FontPreviews, model: AppViewModel) {
         val state = data.state
         val sans = data.fonts.firstOrNull { it.id == selection.font(Slot(Category.SANS, FaceStyle.NORMAL)) }
         val family = Previews.family(library, sans, italic = false)
@@ -115,7 +115,7 @@ object HomeScreen {
         when {
             condition == Condition.NO_PRIVILEGE || condition == Condition.PREPARING -> return emptyList()
             // Nothing can be applied without the configuration, which Check again loads again.
-            condition == Condition.UNREADABLE || condition == Condition.RESTRICTED || state.preparationError != null ->
+            condition == Condition.UNREADABLE || condition == Condition.RESTRICTED || data.config == null ->
                 return listOf(Widgets.Action(stringResource(R.string.check_again), Icons.Default.Refresh, state.operation == null, model::recheck))
         }
         // Restoring also re-enables components and forgets the saved configuration, which stay after a reboot or a tripped guard.
@@ -219,7 +219,7 @@ object HomeScreen {
 
     /** A sample of every category in the chosen fonts; it opens the fonts. */
     @Composable
-    fun Specimen(selection: Selection, fonts: List<LibraryFont>, library: FontLibrary, onClick: () -> Unit) {
+    fun Specimen(selection: Selection, fonts: List<LibraryFont>, library: FontPreviews, onClick: () -> Unit) {
         Widgets.Section(stringResource(R.string.specimen_title)) {
             Category.entries.forEachIndexed { index, category ->
                 val upright = fonts.firstOrNull { it.id == selection.font(Slot(category, FaceStyle.NORMAL)) }

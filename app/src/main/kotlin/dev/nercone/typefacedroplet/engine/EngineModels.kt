@@ -1,6 +1,6 @@
 package dev.nercone.typefacedroplet.engine
 
-import java.security.MessageDigest
+import dev.nercone.typefacedroplet.library.LibraryFont
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -57,21 +57,6 @@ sealed interface Matcher {
             is Language -> LANGUAGE
         }
 
-    /**
-     * Whether this matches `family`, a family of a system document, as the engine decides it
-     * (`Generator::matches`): a family rule by the name of a family that has fonts, a file rule by
-     * the name of one of its files without the extension (`FamilyInfo.stem`). A language rule
-     * matches the unnamed fallback families, never a named one.
-     */
-    fun matches(family: FamilyInfo): Boolean {
-        val name = family.name ?: return false
-        return when (this) {
-            is Family -> family.files.isNotEmpty() && Pattern(pattern).matches(name)
-            is File -> family.files.any { Pattern(pattern).matches(FamilyInfo.stem(it)) }
-            is Language -> false
-        }
-    }
-
     companion object {
         const val FAMILY = "family"
         const val FILE = "file"
@@ -97,46 +82,6 @@ sealed interface Matcher {
                 ?: throw SerializationException("a matcher has exactly one key")
             return of(entry.key, entry.value.jsonPrimitive.content)
         }
-    }
-}
-
-/**
- * A case-sensitive wildcard pattern, as the engine reads it (`pattern.rs`): `*` matches any
- * sequence of characters (including none), `?` exactly one character, and every other character
- * itself. It is matched without a regular expression, in time linear in practice and never
- * exponential, whatever the pattern the user wrote.
- */
-data class Pattern(val text: String) {
-    fun matches(name: String): Boolean {
-        // Compared by code point, as the engine compares characters: `?` matches one character
-        // outside the BMP as well, not one half of it.
-        val text = text.codePoints().toArray()
-        val name = name.codePoints().toArray()
-        val star = '*'.code
-        val any = '?'.code
-        var p = 0
-        var n = 0
-        // The position of the last `*` in the pattern, and of the name where it was met.
-        var starPattern = -1
-        var starName = 0
-        while (n < name.size) {
-            if (p < text.size && (text[p] == any || text[p] == name[n])) {
-                p++
-                n++
-            } else if (p < text.size && text[p] == star) {
-                starPattern = p
-                starName = n
-                p++
-            } else if (starPattern >= 0) {
-                p = starPattern + 1
-                starName++
-                n = starName
-            } else {
-                return false
-            }
-        }
-        while (p < text.size && text[p] == star) p++
-        return p == text.size
     }
 }
 
@@ -214,85 +159,11 @@ data class Config(
 
     fun font(id: String): FontEntry? = fonts.firstOrNull { it.id == id }
 
-    /**
-     * The configuration with every use of a font id in `ids` (an entry, a face of a role) changed
-     * to the id it maps to. An entry whose new id is already listed is dropped, so that each id
-     * stays listed once. Used when a bundled font is replaced by a new release of itself.
-     */
-    fun replaceFonts(ids: Map<String, String>): Config {
-        if (ids.isEmpty()) return this
-        return copy(
-            fonts = fonts.map { entry -> ids[entry.id]?.let { entry.copy(id = it) } ?: entry }.distinctBy { it.id },
-            roles = roles.map { role -> role.copy(faces = role.faces.map { face -> ids[face.font]?.let { face.copy(font = it) } ?: face }) },
-        )
-    }
-
     /** The rules whose action uses the role `name`. */
     fun rulesUsing(name: String): List<Rule> = rules.filter { name in it.action.roles }
 
-    /** Replaces the role `name` with `role`, renaming it in every rule; adds `role` if there is no role `name`. */
-    fun replaceRole(name: String, role: Role): Config {
-        if (role(name) == null) return copy(roles = roles + role)
-        return copy(
-            roles = roles.map { if (it.name == name) role else it },
-            rules = rules.map { rule -> rule.copy(action = rule.action.renameRole(name, role.name)) },
-        )
-    }
-
-    /** Removes the role `name` and every use of it; a rule left with nothing to do is removed. */
-    fun deleteRole(name: String): Config = copy(
-        roles = roles.filter { it.name != name },
-        rules = rules.mapNotNull { rule -> rule.action.withoutRole(name)?.let { rule.copy(action = it) } },
-    )
-
-    /**
-     * Replaces the rule `original` with `rule`, in its place. Rules are found by value, not by an
-     * index that a screen read before another edit moved them; of identical rules, the first is
-     * replaced, which applies the same way. Without `original` in the rules, nothing changes.
-     */
-    fun replaceRule(original: Rule, rule: Rule): Config {
-        val index = rules.indexOf(original)
-        if (index < 0) return this
-        return copy(rules = rules.toMutableList().also { it[index] = rule })
-    }
-
-    /** Removes the rule `rule` (the first of identical rules); without it in the rules, nothing changes. */
-    fun deleteRule(rule: Rule): Config {
-        val index = rules.indexOf(rule)
-        if (index < 0) return this
-        return copy(rules = rules.toMutableList().also { it.removeAt(index) })
-    }
-
-    /** Moves the rule `rule` by `offset` places (negative for earlier); a move past either end changes nothing. */
-    fun moveRule(rule: Rule, offset: Int): Config {
-        val index = rules.indexOf(rule)
-        val target = index + offset
-        if (index < 0 || target !in rules.indices) return this
-        return copy(rules = rules.toMutableList().also { it.add(target, it.removeAt(index)) })
-    }
-
-    /** A role name that no role has yet, based on `base`. */
-    fun uniqueRoleName(base: String): String {
-        val names = roles.map { it.name }.toSet()
-        return generateSequence(1) { it + 1 }.map { if (it == 1) base else "$base ($it)" }.first { it !in names }
-    }
-
     /** The names of the roles some rule uses. */
     fun usedRoles(): Set<String> = rules.flatMapTo(mutableSetOf()) { it.action.roles }
-
-    /**
-     * A digest of what applying this configuration does: the fonts the roles use (by id, face
-     * index and family name), the roles, the rules and the options. Where a font file is
-     * (`FontEntry.source`) does not count, as the engine installs a copy and an update of the
-     * application moves the bundled fonts; neither do fonts no role uses, which the engine does
-     * not install. Two configurations with the same digest apply the same way.
-     */
-    fun digest(): String {
-        val used = roles.flatMapTo(mutableSetOf()) { role -> role.faces.map { it.font } }
-        val essence = copy(fonts = fonts.filter { it.id in used }.map { it.copy(source = FontSource("")) }.sortedBy { it.id })
-        val bytes = EngineJson.json.encodeToString(Config.serializer(), essence).toByteArray(Charsets.UTF_8)
-        return MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
-    }
 
     /** Whether this version of the application knows the format of this configuration. */
     val supported: Boolean get() = version == VERSION
@@ -311,17 +182,6 @@ data class Config(
         fun isComponent(component: String): Boolean = COMPONENT.matches(component)
     }
 }
-
-/** The fonts of the standard roles, for the recommended configuration (`typeface-droplet preset`). */
-@Serializable
-data class Preset(
-    val sans: FontEntry? = null,
-    val sansItalic: FontEntry? = null,
-    val serif: FontEntry? = null,
-    val serifItalic: FontEntry? = null,
-    val mono: FontEntry? = null,
-    val monoItalic: FontEntry? = null,
-)
 
 @Serializable
 data class AxisInfo(val tag: String, val minimum: Float, val default: Float, val maximum: Float, val hidden: Boolean)
@@ -345,8 +205,6 @@ data class FaceInfo(
 @Serializable
 data class FontInfo(val format: String, val size: Long, val faces: List<FaceInfo>)
 
-@Serializable
-data class HashResult(val sha256: String)
 
 @Serializable
 data class FamilyInfo(
@@ -357,6 +215,8 @@ data class FamilyInfo(
     val variant: String? = null,
     val files: List<String> = emptyList(),
     val to: String? = null,
+    /** The index of the first rule of the configuration being edited that matches the family, if one does. */
+    val rule: Int? = null,
 ) {
     companion object {
         val FONT_EXTENSIONS = listOf("ttf", "otf", "ttc")
@@ -426,7 +286,14 @@ enum class RootManager {
 
 /** The boot scripts that apply the saved configuration before the framework starts. */
 @Serializable
-data class BootHook(val managers: List<RootManager> = emptyList(), val scripts: List<String> = emptyList()) {
+data class BootHook(
+    val managers: List<RootManager> = emptyList(),
+    val scripts: List<String> = emptyList(),
+    /** The process ID of the service of the boot hook, while it runs. */
+    val service: Int? = null,
+    /** Whether the cleanup script, which restores the device after the application is uninstalled without the hook, is installed. */
+    val cleanup: Boolean = false,
+) {
     val installed: Boolean get() = scripts.isNotEmpty()
 }
 
@@ -481,8 +348,105 @@ data class ApplyReport(
     val replaced: Int get() = documents.values.maxOfOrNull { it.replaced.size } ?: 0
 }
 
+/** What `typeface-droplet apply` did: the application, and the boot hook installed or removed after it, or why that failed. */
+@Serializable
+data class AppliedReport(val report: ApplyReport, val hook: BootHook? = null, val hookFailure: String? = null)
+
+/** What `typeface-droplet after-boot` did. Serialized with an `outcome` discriminator. */
+@Serializable(with = AfterBootReport.Serializer::class)
+sealed interface AfterBootReport {
+    data class Applied(val report: ApplyReport) : AfterBootReport
+    data object AlreadyApplied : AfterBootReport
+    data object NothingSaved : AfterBootReport
+    data object Disabled : AfterBootReport
+
+    object Serializer : KSerializer<AfterBootReport> {
+        override val descriptor: SerialDescriptor = buildClassSerialDescriptor("AfterBootReport")
+
+        override fun serialize(encoder: Encoder, value: AfterBootReport) {
+            val json = (encoder as JsonEncoder).json
+            encoder.encodeJsonElement(buildJsonObject {
+                when (value) {
+                    is Applied -> {
+                        put("outcome", JsonPrimitive("applied"))
+                        put("report", json.encodeToJsonElement(ApplyReport.serializer(), value.report))
+                    }
+                    AlreadyApplied -> put("outcome", JsonPrimitive("alreadyApplied"))
+                    NothingSaved -> put("outcome", JsonPrimitive("nothingSaved"))
+                    Disabled -> put("outcome", JsonPrimitive("disabled"))
+                }
+            })
+        }
+
+        override fun deserialize(decoder: Decoder): AfterBootReport {
+            val json = (decoder as JsonDecoder).json
+            val element = decoder.decodeJsonElement().jsonObject
+            return when (element["outcome"]?.jsonPrimitive?.content) {
+                "applied" -> Applied(json.decodeFromJsonElement(ApplyReport.serializer(), element["report"] ?: throw SerializationException("applied needs report")))
+                "alreadyApplied" -> AlreadyApplied
+                "nothingSaved" -> NothingSaved
+                "disabled" -> Disabled
+                else -> throw SerializationException("unknown outcome after a boot")
+            }
+        }
+    }
+}
+
 @Serializable
 data class RevertReport(val restarted: List<String>)
+
+/** What `typeface-droplet uninstall` did: the processes restarted to read the original fonts. */
+@Serializable
+data class UninstallReport(val restarted: List<String>)
+
+/**
+ * The choices of the user that the engine keeps with the configuration (`settings.json` of the
+ * store); see crates/typeface-droplet/src/settings.rs.
+ */
+@Serializable
+data class EngineSettings(
+    /** Whether the root manager applies the configuration at every boot, before the framework starts. */
+    val bootHook: Boolean = true,
+    /** Whether the configuration applied last is applied again after a boot when it is not applied yet. */
+    val applyAfterBoot: Boolean = true,
+    /** Whether roles and rules were edited by hand; otherwise they follow the chosen fonts. */
+    val customized: Boolean = false,
+    /** The family names the user wrote for fonts, by font id. */
+    val names: Map<String, String> = emptyMap(),
+)
+
+/** What the screens show of the configuration being edited, as the engine keeps it. */
+@Serializable
+data class WorkspaceReport(
+    val config: Config,
+    val fonts: List<LibraryFont>,
+    /** The chosen font of each slot, by its name (`sans`, `sans-italic`, ...). */
+    val selection: Map<String, String> = emptyMap(),
+    val settings: EngineSettings = EngineSettings(),
+    /** Whether the configuration changed since it was last applied, while it is applied. */
+    val pending: Boolean = false,
+    /** Where a configuration that could not be read was moved by the reading that returned this. */
+    val setAside: String? = null,
+)
+
+/** Everything `typeface-droplet state` tells: the engine, the system and the configuration being edited. */
+@Serializable
+data class StateReport(val engine: VersionReport, val status: StatusReport, val workspace: WorkspaceReport)
+
+/** A font imported into the library; `known` tells that the library had it already. */
+@Serializable
+data class ImportReport(val font: LibraryFont, val known: Boolean, val workspace: WorkspaceReport)
+
+@Serializable
+data class ExportReport(val path: String)
+
+/** The settings as changed, with the boot hook if the change installed or removed it. */
+@Serializable
+data class SettingsReport(val settings: EngineSettings, val hook: BootHook? = null)
+
+/** What `typeface-droplet migrate` did: `migrated` is false when the engine had a configuration already. */
+@Serializable
+data class MigrationReport(val migrated: Boolean, val imported: Int = 0)
 
 @Serializable
 data class SoftRestartReport(val guard: Int? = null)

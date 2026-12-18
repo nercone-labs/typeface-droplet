@@ -101,6 +101,7 @@ object Labels {
             Operation.RESTARTING -> R.string.operation_restarting
             Operation.IMPORTING -> R.string.operation_importing
             Operation.CONFIGURING_BOOT -> R.string.operation_configuring_boot
+            Operation.UNINSTALLING -> R.string.operation_uninstalling
         },
     )
 }

@@ -74,6 +74,7 @@ object Notices {
         }
         Outcome.Reverted -> Triple(Widgets.Tone.INFORMATION, stringResource(R.string.outcome_reverted), stringResource(R.string.outcome_reverted_text))
         Outcome.Restarting -> Triple(Widgets.Tone.INFORMATION, stringResource(R.string.outcome_restarting), stringResource(R.string.outcome_restarting_text))
+        Outcome.Uninstalled -> Triple(Widgets.Tone.INFORMATION, stringResource(R.string.outcome_uninstalled), stringResource(R.string.outcome_uninstalled_text))
         is Outcome.Imported -> Triple(
             Widgets.Tone.INFORMATION,
             stringResource(if (outcome.imported.known) R.string.outcome_import_known else R.string.outcome_imported),

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/sfnt", "crates/fontxml", "crates/mount", "crates/android", "crates/typeface-droplet"]
+members = ["crates/sfnt", "crates/fontxml", "crates/mount", "crates/android", "crates/archive", "crates/typeface-droplet"]
 
 [workspace.package]
 version = "3.0.0"
@@ -15,13 +15,15 @@ sfnt = { path = "crates/sfnt" }
 fontxml = { path = "crates/fontxml" }
 mount = { path = "crates/mount" }
 android = { path = "crates/android" }
+archive = { path = "crates/archive" }
 quick-xml = "0.42"
 rustix = { version = "1.1", default-features = false, features = ["std", "fs", "mount", "thread", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
-lexopt = "0.3"
+clap = { version = "4.5", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 libc = "0.2"
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 
 [profile.release]
 opt-level = "s"

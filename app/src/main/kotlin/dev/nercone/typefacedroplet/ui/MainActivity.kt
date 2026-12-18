@@ -75,10 +75,10 @@ object DropletApp {
     @Composable
     fun Content(model: AppViewModel) {
         val state by model.state.collectAsStateWithLifecycle()
-        val config by model.config.collectAsStateWithLifecycle()
-        val fonts by model.fonts.collectAsStateWithLifecycle()
+        val workspace by model.workspace.collectAsStateWithLifecycle()
         val settings by model.settings.collectAsStateWithLifecycle()
-        val data = remember(state, config, fonts, settings) { ScreenData(state, config, fonts, settings) }
+        val data = remember(state, workspace, settings) { ScreenData(state, workspace, settings) }
+        val config = data.config
         var destination by rememberSaveable { mutableStateOf(Destination.HOME) }
         var page by rememberSaveable { mutableStateOf<SettingsScreen.Page?>(null) }
         val route = Route(destination, page.takeIf { destination == Destination.SETTINGS })
@@ -159,7 +159,7 @@ object DropletApp {
         val context = LocalContext.current
         val outcome = data.state.outcome
         LaunchedEffect(outcome) {
-            if (outcome is Outcome.Applied && !data.settings.notificationsAsked &&
+            if (outcome is Outcome.Applied && !data.app.notificationsAsked &&
                 context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
             ) {
                 model.setNotificationsAsked()

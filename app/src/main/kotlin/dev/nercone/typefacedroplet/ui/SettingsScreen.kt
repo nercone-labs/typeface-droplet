@@ -23,7 +23,10 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import dev.nercone.typefacedroplet.R
-import dev.nercone.typefacedroplet.config.Settings
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.material.icons.filled.Delete
+import dev.nercone.typefacedroplet.engine.EngineSettings
 import dev.nercone.typefacedroplet.engine.BootHook
 import dev.nercone.typefacedroplet.engine.Config
 import dev.nercone.typefacedroplet.engine.Engine
@@ -64,13 +67,13 @@ object SettingsScreen {
             when (page) {
                 null -> item(key = "pages") { Pages(data, onOpen) }
                 Page.PRIVILEGE -> item(key = "privilege") {
-                    Privileges.Choices(data.state.privilege, data.settings.privilege, enabled = data.state.operation == null, onSelect = model::setPrivilegeChoice)
+                    Privileges.Choices(data.state.privilege, data.app.privilege, enabled = data.state.operation == null, onSelect = model::setPrivilegeChoice)
                 }
                 Page.BOOT -> item(key = "boot") { Boot(data, model) }
                 Page.APPLYING -> item(key = "applying") { Configured(data) { config -> Applying(config, model) } }
                 Page.COMPONENTS -> item(key = "components") { Configured(data) { config -> Components(config, model) } }
                 Page.ADVANCED -> item(key = "advanced") { Configured(data) { config -> Advanced(config, data.settings, model) } }
-                Page.ABOUT -> item(key = "about") { About() }
+                Page.ABOUT -> item(key = "about") { About(data, model) }
             }
         }
     }
@@ -87,13 +90,15 @@ object SettingsScreen {
     fun Pages(data: ScreenData, onOpen: (Page) -> Unit) {
         val settings = data.settings
         val config = data.config
+        // As the pages themselves say (`WithConfig`): loading, until a check ended without the configuration.
+        val missing = stringResource(if (data.state.ready) R.string.unknown else R.string.loading)
         val pages = listOf(
-            Triple(Page.APPLYING, Icons.Default.RestartAlt, config?.let { applyingSummary(it) } ?: stringResource(R.string.loading)),
-            Triple(Page.COMPONENTS, Icons.Default.Block, config?.let { pluralStringResource(R.plurals.components_count, it.components.size, it.components.size) } ?: stringResource(R.string.loading)),
+            Triple(Page.APPLYING, Icons.Default.RestartAlt, config?.let { applyingSummary(it) } ?: missing),
+            Triple(Page.COMPONENTS, Icons.Default.Block, config?.let { pluralStringResource(R.plurals.components_count, it.components.size, it.components.size) } ?: missing),
             Triple(Page.BOOT, Icons.Default.PowerSettingsNew, bootSummary(data.state.status?.hook, settings)),
             Triple(Page.ADVANCED, Icons.Default.Tune, stringResource(if (settings.customized) R.string.customized_short else R.string.recommended_short)),
-            Triple(Page.PRIVILEGE, Icons.Default.Security, Privileges.summary(settings.privilege, data.state.privilege)),
-            Triple(Page.ABOUT, Icons.Default.Info, stringResource(R.string.settings_version, version())),
+            Triple(Page.PRIVILEGE, Icons.Default.Security, Privileges.summary(data.app.privilege, data.state.privilege)),
+            Triple(Page.ABOUT, Icons.Default.Info, stringResource(R.string.settings_version, version(), data.state.engine?.version ?: "?")),
         )
         Widgets.Group {
             pages.forEachIndexed { index, (page, icon, summary) ->
@@ -104,7 +109,7 @@ object SettingsScreen {
 
     /** What happens at boot, in a line: by the root manager, by this application, or nothing. */
     @Composable
-    fun bootSummary(hook: BootHook?, settings: Settings.Values): String = when {
+    fun bootSummary(hook: BootHook?, settings: EngineSettings): String = when {
         settings.bootHook && hook?.installed == true -> stringResource(R.string.boot_hook_installed, Labels.rootManagers(hook.managers))
         settings.bootHook && hook != null && hook.managers.isEmpty() && settings.applyAfterBoot -> stringResource(R.string.boot_no_manager_application)
         settings.applyAfterBoot -> stringResource(R.string.boot_application)
@@ -148,6 +153,8 @@ object SettingsScreen {
                 headline = stringResource(R.string.settings_apply_after_boot),
                 supporting = stringResource(R.string.settings_apply_after_boot_help),
                 checked = settings.applyAfterBoot,
+                // The choice is kept by the engine, in the store only root can write.
+                enabled = data.state.privilege?.privilege != null,
                 onChange = model::setApplyAfterBoot,
             )
         }
@@ -160,7 +167,7 @@ object SettingsScreen {
                 val count = TARGETS.size + 1
                 TARGETS.forEachIndexed { index, (target, title) ->
                     Widgets.SwitchItem(index, count, stringResource(title), null, target in config.restart) { enabled ->
-                        model.configure { it.copy(restart = if (enabled) (it.restart + target).distinct() else it.restart - target) }
+                        model.setRestart(target, enabled)
                     }
                 }
                 Widgets.StringListItem(
@@ -170,8 +177,8 @@ object SettingsScreen {
                     label = stringResource(R.string.settings_package),
                     help = stringResource(R.string.restart_other_help),
                     validate = { Config.PACKAGE.matches(it) && it !in config.restart },
-                    onAdd = { target -> model.configure { it.copy(restart = (it.restart + target).distinct()) } },
-                    onRemove = { target -> model.configure { it.copy(restart = it.restart - target) } },
+                    onAdd = { target -> model.setRestart(target, true) },
+                    onRemove = { target -> model.setRestart(target, false) },
                 )
             }
             Widgets.Section(stringResource(R.string.settings_guard), null) {
@@ -182,7 +189,7 @@ object SettingsScreen {
                     options = options,
                     selected = config.guardSeconds,
                     describe = { Labels.guard(it) },
-                    onSelect = { seconds -> model.configure { it.copy(guardSeconds = seconds) } },
+                    onSelect = model::setGuard,
                     description = stringResource(R.string.settings_guard_help),
                     help = { seconds -> if (seconds == 0) stringResource(R.string.settings_guard_off_help) else null },
                 )
@@ -194,7 +201,7 @@ object SettingsScreen {
     fun Components(config: Config, model: AppViewModel) {
         Widgets.Section(null, stringResource(R.string.settings_components_help)) {
             Widgets.SwitchItem(0, 2, stringResource(R.string.components_provider), stringResource(R.string.components_provider_help), PROVIDER.all { it in config.components }) { enabled ->
-                model.configure { it.copy(components = if (enabled) (it.components + PROVIDER).distinct() else it.components - PROVIDER.toSet()) }
+                PROVIDER.forEach { component -> model.setComponent(component, enabled) }
             }
             Widgets.StringListItem(
                 1, 2,
@@ -203,14 +210,14 @@ object SettingsScreen {
                 label = stringResource(R.string.settings_component),
                 help = stringResource(R.string.components_other_help),
                 validate = { Config.isComponent(it) && it !in config.components },
-                onAdd = { component -> model.configure { it.copy(components = (it.components + component).distinct()) } },
-                onRemove = { component -> model.configure { it.copy(components = it.components - component) } },
+                onAdd = { component -> model.setComponent(component, true) },
+                onRemove = { component -> model.setComponent(component, false) },
             )
         }
     }
 
     @Composable
-    fun Advanced(config: Config, settings: Settings.Values, model: AppViewModel) {
+    fun Advanced(config: Config, settings: EngineSettings, model: AppViewModel) {
         var confirm by rememberSaveable { mutableStateOf(false) }
         Column(verticalArrangement = Arrangement.spacedBy(Widgets.SPACING)) {
             Widgets.Section(stringResource(R.string.settings_rules), stringResource(if (settings.customized) R.string.customized_text else R.string.recommended_text)) {
@@ -218,23 +225,46 @@ object SettingsScreen {
             }
             Widgets.Section(stringResource(R.string.settings_documents), null) {
                 Widgets.SwitchItem(0, 1, stringResource(R.string.settings_unknown_versions), stringResource(R.string.settings_unknown_versions_help), config.allowUnknownVersions) { enabled ->
-                    model.configure { it.copy(allowUnknownVersions = enabled) }
+                    model.setUnknownVersions(enabled)
                 }
             }
         }
         if (confirm) Widgets.Confirm(stringResource(R.string.reset_title), stringResource(R.string.reset_text), stringResource(R.string.reset_confirm), model::reset) { confirm = false }
     }
 
+    /**
+     * The versions, where the engine keeps its files, and the way to remove them: the engine
+     * restores the device before the system uninstaller removes the application, which works with
+     * every privilege, also where no root manager runs the boot hook that would do it afterwards.
+     */
     @Composable
-    fun About() {
+    fun About(data: ScreenData, model: AppViewModel) {
         val uri = LocalUriHandler.current
+        val context = LocalContext.current
+        var confirm by rememberSaveable { mutableStateOf(false) }
         Column(verticalArrangement = Arrangement.spacedBy(Widgets.SPACING)) {
-            Widgets.Identity(stringResource(R.string.settings_version, version()))
+            Widgets.Identity(stringResource(R.string.settings_version, version(), data.state.engine?.version ?: "?"))
             Widgets.Section(null, stringResource(R.string.settings_uninstall)) {
-                Widgets.Item(0, 3, stringResource(R.string.settings_store_title), stringResource(R.string.settings_store, Engine.STORE), Icons.Default.Folder)
-                Widgets.Item(1, 3, stringResource(R.string.settings_license_title), stringResource(R.string.settings_fonts_license), Icons.Default.FontDownload)
-                Widgets.Item(2, 3, stringResource(R.string.settings_source_title), SOURCE, Icons.Default.Code, onClick = { Widgets.open(uri, SOURCE) })
+                Widgets.Item(0, 4, stringResource(R.string.settings_store_title), stringResource(R.string.settings_store, Engine.STORE), Icons.Default.Folder)
+                Widgets.Item(1, 4, stringResource(R.string.settings_license_title), stringResource(R.string.settings_fonts_license), Icons.Default.FontDownload)
+                Widgets.Item(2, 4, stringResource(R.string.settings_source_title), SOURCE, Icons.Default.Code, onClick = { Widgets.open(uri, SOURCE) })
+                Widgets.Item(
+                    3, 4,
+                    stringResource(R.string.uninstall),
+                    stringResource(R.string.uninstall_help),
+                    Icons.Default.Delete,
+                    // Restoring the device needs root, and must not run beside another operation.
+                    enabled = data.state.idle,
+                    onClick = { confirm = true },
+                )
             }
+        }
+        if (confirm) {
+            Widgets.Confirm(stringResource(R.string.uninstall_title), stringResource(R.string.uninstall_text), stringResource(R.string.uninstall_confirm), {
+                model.uninstall {
+                    context.startActivity(Intent(Intent.ACTION_DELETE, Uri.fromParts("package", context.packageName, null)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                }
+            }) { confirm = false }
         }
     }
 }

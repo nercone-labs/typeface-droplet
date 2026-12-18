@@ -4,24 +4,30 @@
 
 TypeFace Droplet is two programs:
 
-- **The application** (Kotlin, Jetpack Compose, Material 3 Expressive) holds the font library and
-  the configuration, shows the state of the system and runs the engine.
-- **The engine** (Rust, `crates/typeface-droplet`) does everything that needs root: it installs
-  fonts, generates the font configuration documents of the system, mounts them, reloads the font
-  service and guards the system afterwards. It is packaged as `libtypeface-droplet.so` so that the
-  package installer extracts it into the native library directory, the one place an application
-  may execute its own files from (`useLegacyPackaging`, `extractNativeLibs`).
+- **The engine** (Rust, `crates/typeface-droplet`) does everything: it keeps the font library, the
+  configuration being edited and the settings, installs fonts, generates the font configuration
+  documents of the system, mounts them, reloads the font service, guards the system afterwards,
+  runs at boot and restores the device when the application is removed. Every operation is a
+  command of its command line (clap), documented for users in [docs/cli.md](../docs/cli.md). It
+  is packaged as `libtypeface-droplet.so` so that the package installer extracts it into the
+  native library directory, the one place an application may execute its own files from
+  (`useLegacyPackaging`, `extractNativeLibs`).
+- **The application** (Kotlin, Jetpack Compose, Material 3 Expressive) is the interface of the
+  engine: it shows what the engine reports, runs one command for every change the user makes,
+  and keeps only its own choices (the privilege, whether it asked for notifications).
 
 The application runs the engine as root through `su` of the root manager or through a Shizuku or
 Sui user service (see [shared-code.md](shared-code.md), "The privilege"). The engine prints one
 JSON line, `{"ok": …, "log": […], "result": …}` or an error with its `kind`; the application reads
 nothing else (`EngineProtocol`). This line, the command line and the files of the store are the
 contract between the two halves and are kept compatible between versions, because an update
-replaces the application while the store and the boot hook stay.
+replaces the application while the store and the boot hook stay: the command lines that boot
+scripts of earlier versions run (`boot --package P --store S`, `cleanup`, `guard`) are still
+accepted, with the options before or after the command.
 
-The split puts every decision that can damage the system in the engine, where it is tested
-without a device, and leaves the network-free, root-free work (choosing fonts, editing rules) to
-the application.
+Putting every decision in the engine means each is made once, tested without a device, and
+reachable from a shell; [application.md](application.md), "Why the engine keeps everything", has
+the reasons and what was set aside.
 
 ## The crates
 
@@ -40,7 +46,10 @@ The engine crate is split by concern:
 
 | Module | Role |
 | --- | --- |
-| `engine.rs` | `Engine`: the commands, in order (`begin`, `apply`, `boot`, `revert`, `soft_restart`, `cleanup`, the hook, `status`) |
+| `main.rs` | The command line (clap): parses a command, runs it, prints its report |
+| `engine.rs` | `Engine`: the operations on the system (`begin`, `apply`, `boot`, `after_boot`, `revert`, `soft_restart`, `cleanup`, `uninstall`, the hook, `status`) |
+| `workspace.rs`, `settings.rs`, `library.rs`, `selection.rs` | What the user edits: the configuration being edited, the settings, the font library, the fonts chosen for the slots |
+| `service.rs`, `journal.rs` | The process the boot hook keeps running; what the engine created outside its store |
 | `plan.rs` | `FontPlan`: which installed fonts each role needs, and the generation of the documents |
 | `generator.rs`, `document.rs` | `Generator` rewrites a system document; `SystemDocument` reads the originals |
 | `store.rs`, `skeleton.rs` | `FontStore` installs fonts; `FontDirectory` adds them to the read-only font directories |
@@ -61,13 +70,23 @@ Everything the engine keeps is in `/data/adb/typeface-droplet` (`FontStore::DEFA
 | `fonts/` | Installed fonts, `TypeFaceDroplet-<digest>.<ext>`, the digest covering the font's id, face index and family name (`FontStore::file_name`); the family name is written into the copy when the configuration asks |
 | `documents/` | The generated documents, bind-mounted over the system's |
 | `config.json` | The configuration applied last, which the boot hook applies |
+| `draft.json` | The configuration being edited |
+| `settings.json` | The settings of the user |
+| `library.json`, `library/` | The font library: its list, and the imported fonts as `<sha256>.<format>` |
 | `state.json` | What is mounted, the guard, the components disabled, the boot it was applied in |
+| `journal.json` | The directories outside the store that the engine created |
 | `droplet.log`, `droplet.log.old` | The engine log, rotated at its size limit |
 | `lock` | Held (`flock`) by every command that changes the store |
+| `service.lock` | Held by the service of the boot hook; holds its process ID |
 | `bin/typeface-droplet` | The copy of the engine that the boot hook runs |
 
+The store and `bin/` are 0700 whatever the umask of the caller (a root shell may have 0), so only
+root reaches anything inside; the files the user's choices are in are 0600 besides. The generated
+documents and installed fonts are reached by the system through their bind mounts, not through the
+store.
+
 The boot hook is `typeface-droplet.sh` in `/data/adb/post-fs-data.d` (Magisk) or
-`/data/adb/post-mount.d` (KernelSU, APatch).
+`/data/adb/post-mount.d` (KernelSU, APatch), and `typeface-droplet.sh` in `/data/adb/service.d`.
 
 ## Names of the engine
 

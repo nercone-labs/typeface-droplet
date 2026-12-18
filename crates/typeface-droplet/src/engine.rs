@@ -1,17 +1,18 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use android::{FontService, PackageManager, SystemProperty};
+use android::{FileWatch, FontService, PackageList, PackageManager, SystemProperty};
 use mount::Mount;
 
 use crate::{
-    ApplyMode, ApplyReport, BootHook, BootReport, Components, Config, Daemon, DocumentKind, DropletError, FamilyInfo, FontDirectory, FontKey, FontPlan,
-    FontStore, GeneratedDocument, Guard, GuardState, GuardTarget, InitNamespace, InstalledFont, Log, MountedDocument, PackageDirectories, ProcessRestart,
-    ReloadOutcome, RootAccess, State, StatusReport, SystemDocument,
+    AfterBootReport, ApplyMode, ApplyReport, BootHook, BootReport, Components, Config, Daemon, DocumentKind, DropletError, FamilyInfo, FontDirectory, FontKey,
+    FontLibrary, FontPlan, FontStore, GeneratedDocument, Guard, GuardState, GuardTarget, InitNamespace, InstalledFont, Journal, Log, MountedDocument,
+    PackageDirectories, ProcessRestart, ReloadOutcome, RootAccess, Service, ServiceReport, Settings, State, StatusReport, SystemDocument, Workspace,
 };
 
 /// The engine: applies and reverts configurations on the running system.
@@ -33,6 +34,7 @@ impl Engine {
     /// How often `cleanup` looks whether the system has finished starting.
     pub const CLEANUP_POLL_INTERVAL: Duration = Duration::from_secs(2);
     pub const CLEANUP_COMMAND: &'static str = "cleanup";
+    pub const BOOT_COMMAND: &'static str = "boot";
 
     pub fn new(store: FontStore) -> Engine {
         let log = Log::new(Some(store.log_path()).filter(|path| path.parent().is_some_and(|parent| parent.is_dir())));
@@ -53,15 +55,16 @@ impl Engine {
         Ok(lock)
     }
 
-    /// Lists the families of the original system documents.
-    pub fn families(&mut self) -> Result<Vec<FamilyInfo>, DropletError> {
+    /// Lists the families of the original system documents, each with the first of `rules` that
+    /// matches it.
+    pub fn families(&mut self, rules: &[crate::Rule]) -> Result<Vec<FamilyInfo>, DropletError> {
         let documents = if RootAccess::is_root() {
             InitNamespace::enter()?;
             SystemDocument::originals()?
         } else {
             DocumentKind::ALL.into_iter().filter_map(|kind| SystemDocument::read(kind).ok().flatten()).collect()
         };
-        FamilyInfo::list(documents)
+        FamilyInfo::list(documents, rules)
     }
 
     /// Applies a configuration: installs its fonts, generates the documents, mounts them,
@@ -325,8 +328,7 @@ impl Engine {
 
     /// Removes every trace of the engine once `package` is uninstalled: waits until the system
     /// has started, asks the package manager whether `package` is installed, and if it is not,
-    /// restores the components, removes the documents, the boot hook and the store.
-    /// Returns whether it cleaned up.
+    /// restores the device (`Engine::uninstall`). Returns whether it did.
     pub fn cleanup(&mut self, package: &str) -> Result<bool, DropletError> {
         RootAccess::require()?;
         let started = Instant::now();
@@ -336,25 +338,97 @@ impl Engine {
             }
             thread::sleep(Engine::CLEANUP_POLL_INTERVAL);
         }
-        if PackageManager::is_installed(package)? {
+        // Both the package directories and the package manager must find it gone: one answer of
+        // the package manager alone must not remove the user's configuration.
+        if PackageDirectories::system().contains(package) || PackageManager::is_installed(package)? {
             self.log.info(format!("{package} is installed; nothing to clean up"));
             return Ok(false);
         }
-        // The store may be gone already (removed by hand, or by an earlier cleanup); its lock
-        // is then neither needed nor possible.
-        let _lock = if self.store.root.is_dir() { Some(self.store.lock()?) } else { None };
-        let mut state = State::load(&self.store.state_path(), &mut self.log)?;
-        state.components = Components::apply(&[], &state.components, &mut self.log);
-        if !state.components.is_empty() {
-            state.save(&self.store.state_path())?;
-            return Err(DropletError::Refused("some components could not be restored; the store is kept".to_string()));
+        self.uninstall()?;
+        Ok(true)
+    }
+
+    /// Leaves the device as it was before the engine was first used: the generated documents are
+    /// removed and the font service reloaded (while the framework runs), the disabled components
+    /// are restored as they were, the configured processes restarted, the boot hook removed with
+    /// the directories the engine created for it (`Journal`), the service ended, and the store
+    /// removed. The fonts added to the system font directories stay mounted until the next boot,
+    /// so that running processes never lose a font file they may still read; they are gone after
+    /// it, and nothing brings them back.
+    ///
+    /// When a component cannot be restored, nothing else is removed and the store is kept, so
+    /// that the records of what to restore survive for the next attempt (a boot runs it again).
+    /// Returns the processes it restarted.
+    pub fn uninstall(&mut self) -> Result<Vec<String>, DropletError> {
+        RootAccess::require()?;
+        if !self.store.root.is_dir() {
+            // Removed already (by hand, or by an earlier attempt); only what lies outside is left.
+            BootHook::remove(&self.store)?;
+            return Ok(Vec::new());
         }
-        InitNamespace::detach_documents(&mut self.log);
+        let _lock = self.store.lock()?;
+        let journal = Journal::load(&self.store)?;
+        let mut state = State::load(&self.store.state_path(), &mut self.log)?;
+        state.adopt_boot();
+        Guard::stop(&state, &self.store);
+        if let GuardState::Watching { .. } = state.guard {
+            state.guard = GuardState::Idle;
+        }
+        let framework = SystemProperty::is_boot_completed();
+        let detached = InitNamespace::detach_documents(&mut self.log);
+        if detached > 0 {
+            self.log.info(format!("removed {detached} generated documents"));
+            if framework && let Err(error) = FontService::restart() {
+                self.log.error(format!("the font service failed to reload: {error}"));
+            }
+        }
+        state.applied = false;
+        state.documents.clear();
+        state.components = Components::apply(&[], &state.components, &mut self.log);
+        state.save(&self.store.state_path())?;
+        if !state.components.is_empty() {
+            return Err(DropletError::Refused("some components could not be restored; the store is kept to try again".to_string()));
+        }
+        let restarted = if framework && detached > 0 { ProcessRestart::run(&state.restart, &mut self.log) } else { Vec::new() };
         BootHook::remove(&self.store)?;
+        journal.restore(&mut self.log);
+        if let Err(error) = Service::new(&self.store).stop() {
+            self.log.warning(format!("the service did not end: {error}; it ends by itself without its script"));
+        }
+        self.log.info("removed the boot hook and the store");
+        // The log file lies in the store, which goes now; the lines stay, for the caller to show.
+        self.log.detach_file();
         match fs::remove_dir_all(&self.store.root) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(DropletError::io_at("remove", &self.store.root, error)),
-            _ => Ok(true),
+            _ => Ok(restarted),
         }
+    }
+
+    /// Applies the configuration applied last when it is not shown now, after a boot in which the
+    /// early script did not apply it (no root manager runs boot scripts, the hook is off, or a
+    /// module covered the documents). Nothing is applied when the user turned this off, when
+    /// nothing was applied, or while the guard tripped in the boot before. The application runs
+    /// it after `BOOT_COMPLETED`, and the service at the `service` stage; the lock of the store
+    /// makes the second one find the configuration applied.
+    pub fn after_boot(&mut self) -> Result<AfterBootReport, DropletError> {
+        RootAccess::require()?;
+        let _lock = self.begin()?;
+        let settings = Settings::load(&Workspace::settings_path(&self.store))?.unwrap_or_default();
+        if !settings.apply_after_boot {
+            return Ok(AfterBootReport::Disabled);
+        }
+        let Some(mut config) = self.store.load_config()? else { return Ok(AfterBootReport::NothingSaved) };
+        InitNamespace::enter()?;
+        let table = InitNamespace::mount_table()?;
+        if DocumentKind::ALL.into_iter().any(|kind| kind.shows_generated(&table)) {
+            return Ok(AfterBootReport::AlreadyApplied);
+        }
+        // The fonts the library still has may have moved with an update of the application; the
+        // others are found by their installed copies.
+        if let Ok(library) = FontLibrary::load(&self.store, &mut self.log) {
+            config.relocate(&library.fonts);
+        }
+        Ok(AfterBootReport::Applied { report: self.apply_locked(&config, ApplyMode::Boot)? })
     }
 
     /// Removes the generated documents and the saved configuration, reloads the font service,
@@ -365,6 +439,19 @@ impl Engine {
     pub fn revert(&mut self) -> Result<Vec<String>, DropletError> {
         RootAccess::require()?;
         let _lock = self.begin()?;
+        self.revert_locked()
+    }
+
+    /// `revert`, for a caller that holds the lock of the store. The digest of what was applied is
+    /// forgotten too, since nothing is applied any more.
+    pub fn revert_locked(&mut self) -> Result<Vec<String>, DropletError> {
+        let settings_path = Workspace::settings_path(&self.store);
+        if let Some(mut settings) = Settings::load(&settings_path)?
+            && settings.applied_digest.is_some()
+        {
+            settings.applied_digest = None;
+            settings.save(&settings_path)?;
+        }
         let mut state = State::load(&self.store.state_path(), &mut self.log)?;
         state.adopt_boot();
         Guard::stop(&state, &self.store);
@@ -437,13 +524,66 @@ impl Engine {
     pub fn install_hook(&mut self, package: &str) -> Result<BootHook, DropletError> {
         RootAccess::require()?;
         let _lock = self.begin()?;
+        self.install_hook_locked(package)
+    }
+
+    /// `install_hook`, for a caller that holds the lock of the store. A service that runs an
+    /// earlier copy of the engine is ended, and the service is started when it does not run, so
+    /// that it works without a reboot.
+    pub fn install_hook_locked(&mut self, package: &str) -> Result<BootHook, DropletError> {
         let hook = BootHook::install(&self.store, package)?;
+        if hook.has_service() {
+            let service = Service::new(&self.store);
+            if let Some(pid) = service.running()
+                && !Engine::same_file(Path::new(&format!("/proc/{pid}/exe")), &self.store.executable_path())
+            {
+                service.stop()?;
+            }
+            if service.running().is_none() {
+                let arguments = [Service::COMMAND, "--package", package, "--store", &self.store.root.to_string_lossy()].map(str::to_string);
+                let pid = Daemon::spawn_from(&self.store.executable_path(), &arguments)?;
+                match service.wait_started() {
+                    Some(_) => self.log.info("started the service"),
+                    None => self.log.warning(format!("started the service ({pid}), but it does not hold its lock yet")),
+                }
+            }
+        }
         if hook.scripts.is_empty() {
             self.log.info("no root manager runs boot scripts; the boot hook is not installed");
         } else {
             self.log.info(format!("installed the boot hook: {}", hook.scripts.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join(", ")));
         }
-        Ok(hook)
+        Ok(BootHook::current(&self.store))
+    }
+
+    /// Installs the cleanup script (`BootHook::install_cleanup`) when the engine keeps a store and
+    /// nothing else restores the device after the application is uninstalled: the early script of
+    /// the boot hook is not installed, and the cleanup script of this version is not either (one
+    /// of an earlier version is replaced, with the copy of the engine). Run after every command,
+    /// as many of them make the store (reading the workspace does). While another engine process
+    /// holds the lock of the store, nothing is done: its command ends with this too. Returns the
+    /// hook when the script was installed.
+    pub fn ensure_cleanup(&mut self, package: &str) -> Result<Option<BootHook>, DropletError> {
+        let needed = |store: &FontStore| -> Result<bool, DropletError> {
+            if !store.root.is_dir() {
+                return Ok(false);
+            }
+            let hook = BootHook::current(store);
+            Ok(!hook.is_installed() && !hook.managers.is_empty() && !BootHook::has_current_cleanup(store, package)?)
+        };
+        if !needed(&self.store)? {
+            return Ok(None);
+        }
+        let Some(lock) = self.store.try_lock()? else { return Ok(None) };
+        // An uninstall may have removed the store, with the file just locked, while this waited
+        // for the lock: installing now would make the store again after it.
+        let linked = lock.metadata().map_err(|error| DropletError::io_at("read", &self.store.lock_path(), error))?.nlink() > 0;
+        if !linked || !needed(&self.store)? {
+            return Ok(None);
+        }
+        let hook = BootHook::install_cleanup(&self.store, package)?;
+        self.log.info("installed the cleanup script, which restores the device once the application is uninstalled");
+        Ok(Some(hook))
     }
 
     pub fn remove_hook(&mut self) -> Result<BootHook, DropletError> {
@@ -451,6 +591,96 @@ impl Engine {
         let hook = BootHook::remove(&self.store)?;
         self.log.info("removed the boot hook");
         Ok(hook)
+    }
+
+    /// Installs or removes the boot hook as `settings` say.
+    pub fn synchronize_hook_locked(&mut self, settings: &Settings, package: &str) -> Result<BootHook, DropletError> {
+        if settings.boot_hook {
+            self.install_hook_locked(package)
+        } else {
+            let hook = BootHook::remove(&self.store)?;
+            self.log.info("removed the boot hook");
+            Ok(hook)
+        }
+    }
+
+    /// Whether two paths name the same file (the same device and inode).
+    pub fn same_file(a: &Path, b: &Path) -> bool {
+        match (fs::metadata(a), fs::metadata(b)) {
+            (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+            _ => false,
+        }
+    }
+
+    /// Runs the service (`Service`) for the application `package`: once the system has started,
+    /// applies the configuration if it was not applied (`after_boot`), then waits for changes of
+    /// the package list and restores the device (`uninstall`) once the application is gone. It
+    /// ends when it did, or when the service script was removed. A round that fails is logged
+    /// and the service goes on; a watch that ends is started again.
+    pub fn service(&mut self, package: &str, service: &Service) -> Result<ServiceReport, DropletError> {
+        RootAccess::require()?;
+        if !Config::is_package_name(package) {
+            return Err(DropletError::Refused(format!("\"{package}\" is not a package name")));
+        }
+        let Some(_lock) = service.lock()? else {
+            return Ok(ServiceReport::AlreadyRunning { pid: service.running() });
+        };
+        service.detach();
+        while !SystemProperty::is_boot_completed() {
+            thread::sleep(service.boot_poll);
+        }
+        match self.after_boot() {
+            Ok(report) => self.log.info(format!("after the boot: {report:?}")),
+            Err(error) => self.log.warning(format!("the configuration was not applied after the boot: {error}")),
+        }
+        let list = Path::new(PackageList::PATH);
+        loop {
+            let mut watch = loop {
+                match FileWatch::new(list) {
+                    Ok(watch) => break watch,
+                    Err(error) => {
+                        self.log.warning(format!("cannot watch {} for removed applications; the service tries again: {error}", list.display()));
+                        self.log.lines.clear();
+                        thread::sleep(service.settle);
+                    }
+                }
+            };
+            loop {
+                if let Some(report) = self.service_step(package)? {
+                    return Ok(report);
+                }
+                // The lines were written to the log file; keeping them would grow without bound.
+                self.log.lines.clear();
+                if let Err(error) = watch.wait() {
+                    self.log.warning(format!("the watch of {} ended; the service watches it again: {error}", list.display()));
+                    thread::sleep(service.settle);
+                    break;
+                }
+                thread::sleep(service.settle);
+                let _ = watch.take_pending();
+            }
+        }
+    }
+
+    /// One round of the service: `Uninstalled` once the application is gone and the device was
+    /// restored, `Stopped` once the service script was removed, `None` to go on. `packages.list`
+    /// also leaves out applications whose storage is unmounted (an ejected adopted card), so an
+    /// absence there is confirmed with the package manager; when it cannot answer, nothing is done.
+    pub fn service_step(&mut self, package: &str) -> Result<Option<ServiceReport>, DropletError> {
+        let listed = PackageList::read().map(|packages| packages.iter().any(|entry| entry.name == package)).unwrap_or(true);
+        if !listed && PackageManager::is_installed(package).is_ok_and(|installed| !installed) {
+            self.log.warning(format!("{package} is uninstalled; the device is restored"));
+            match self.uninstall() {
+                Ok(_) => return Ok(Some(ServiceReport::Uninstalled)),
+                Err(error) => self.log.error(format!("the device could not be restored; the next boot tries again: {error}")),
+            }
+            return Ok(Some(ServiceReport::Uninstalled));
+        }
+        if !BootHook::current(&self.store).has_service() {
+            self.log.info("the service script was removed; the service ends");
+            return Ok(Some(ServiceReport::Stopped));
+        }
+        Ok(None)
     }
 
     /// The current state, checked against the live mounts and the font service.
@@ -478,7 +708,7 @@ impl Engine {
             guard: state.guard,
             components: state.components,
             documents: DocumentKind::ALL.into_iter().filter(|kind| kind.path().exists()).collect(),
-            hook: BootHook::current(),
+            hook: BootHook::current(&self.store),
         })
     }
 

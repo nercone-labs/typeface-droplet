@@ -332,3 +332,229 @@ impl Config {
             })
     }
 }
+
+impl Action {
+    /// The roles the action uses.
+    pub fn roles(&self) -> Vec<&str> {
+        match self {
+            Action::Replace(role) => vec![role.as_str()],
+            Action::Prepend(entries) => entries.iter().map(|entry| entry.role.as_str()).collect(),
+        }
+    }
+
+    /// The action with the role `from` named `to`.
+    pub fn rename_role(&self, from: &str, to: &str) -> Action {
+        match self {
+            Action::Replace(role) if role == from => Action::Replace(to.to_string()),
+            Action::Replace(_) => self.clone(),
+            Action::Prepend(entries) => Action::Prepend(
+                entries.iter().map(|entry| if entry.role == from { FallbackEntry { role: to.to_string(), ..entry.clone() } } else { entry.clone() }).collect(),
+            ),
+        }
+    }
+
+    /// The action without the role `name`, or `None` if nothing would be left of it.
+    pub fn without_role(&self, name: &str) -> Option<Action> {
+        match self {
+            Action::Replace(role) => (role != name).then(|| self.clone()),
+            Action::Prepend(entries) => {
+                let rest: Vec<FallbackEntry> = entries.iter().filter(|entry| entry.role != name).cloned().collect();
+                (!rest.is_empty()).then_some(Action::Prepend(rest))
+            }
+        }
+    }
+}
+
+/// What a family is given by `Config::assign`: an existing role, or a single font, for which a
+/// role named after the family is made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Assignment {
+    Role(String),
+    Font(String),
+}
+
+impl Config {
+    /// A configuration of the current version with nothing in it and the default options.
+    pub fn empty() -> Config {
+        Config {
+            version: Config::VERSION,
+            fonts: Vec::new(),
+            roles: Vec::new(),
+            rules: Vec::new(),
+            components: Vec::new(),
+            restart: Vec::new(),
+            guard_seconds: Config::default_guard_seconds(),
+            allow_unknown_versions: false,
+        }
+    }
+
+    /// The rules whose action uses the role `name`.
+    pub fn rules_using(&self, name: &str) -> Vec<&Rule> {
+        self.rules.iter().filter(|rule| rule.action.roles().contains(&name)).collect()
+    }
+
+    /// Replaces the role `name` with `role`, renaming it in every rule; adds `role` when there is
+    /// no role `name`.
+    pub fn replace_role(&mut self, name: &str, role: Role) {
+        let Some(position) = self.roles.iter().position(|existing| existing.name == name) else {
+            self.roles.push(role);
+            return;
+        };
+        let renamed = role.name.clone();
+        self.roles[position] = role;
+        for rule in &mut self.rules {
+            rule.action = rule.action.rename_role(name, &renamed);
+        }
+    }
+
+    /// Removes the role `name` and every use of it; a rule left with nothing to do is removed.
+    pub fn delete_role(&mut self, name: &str) {
+        self.roles.retain(|role| role.name != name);
+        self.rules = self.rules.iter().filter_map(|rule| rule.action.without_role(name).map(|action| Rule { matcher: rule.matcher.clone(), action })).collect();
+    }
+
+    /// Replaces the rule `original` with `rule`, in its place. Rules are found by value, not by
+    /// an index that may have changed since it was read; of identical rules, the first is
+    /// replaced, which applies the same way. Returns whether `original` was found.
+    pub fn replace_rule(&mut self, original: &Rule, rule: Rule) -> bool {
+        let Some(index) = self.rules.iter().position(|existing| existing == original) else { return false };
+        self.rules[index] = rule;
+        true
+    }
+
+    /// Inserts `rule` at `index` (at the end when it is past the end).
+    pub fn insert_rule(&mut self, index: Option<usize>, rule: Rule) {
+        let index = index.unwrap_or(self.rules.len()).min(self.rules.len());
+        self.rules.insert(index, rule);
+    }
+
+    /// Removes the rule `rule` (the first of identical rules). Returns whether it was found.
+    pub fn delete_rule(&mut self, rule: &Rule) -> bool {
+        let Some(index) = self.rules.iter().position(|existing| existing == rule) else { return false };
+        self.rules.remove(index);
+        true
+    }
+
+    /// Moves the rule `rule` by `offset` places (negative for earlier). A move past either end,
+    /// or of a rule that is not there, changes nothing. Returns whether it moved.
+    pub fn move_rule(&mut self, rule: &Rule, offset: i64) -> bool {
+        let Some(index) = self.rules.iter().position(|existing| existing == rule) else { return false };
+        let Some(target) = i64::try_from(index).ok().and_then(|index| index.checked_add(offset)).and_then(|target| usize::try_from(target).ok()) else {
+            return false;
+        };
+        if target >= self.rules.len() {
+            return false;
+        }
+        let moved = self.rules.remove(index);
+        self.rules.insert(target, moved);
+        true
+    }
+
+    /// A role name that no role has yet, based on `base`: `base`, `base (2)`, `base (3)`, ...
+    pub fn unique_role_name(&self, base: &str) -> String {
+        let names: HashSet<&str> = self.roles.iter().map(|role| role.name.as_str()).collect();
+        (1u32..)
+            .map(|number| if number == 1 { base.to_string() } else { format!("{base} ({number})") })
+            .find(|name| !names.contains(name.as_str()))
+            .unwrap_or_else(|| base.to_string())
+    }
+
+    /// Gives the named family `family` a role or a font with a rule that matches its name exactly
+    /// and goes first, so that it wins; an earlier rule of the same match is replaced. A font gets
+    /// a role of its own, named after the family.
+    pub fn assign(&mut self, family: &str, assignment: Assignment) {
+        let matcher = Matcher::Family(Pattern::new(family));
+        self.rules.retain(|rule| rule.matcher != matcher);
+        let role = match assignment {
+            Assignment::Role(role) => role,
+            Assignment::Font(font) => {
+                let name = self.unique_role_name(family);
+                self.roles.push(Role {
+                    name: name.clone(),
+                    faces: vec![Face { font, style: None, weight: None, axes: BTreeMap::new() }],
+                    axes: BTreeMap::new(),
+                });
+                name
+            }
+        };
+        self.rules.insert(0, Rule { matcher, action: Action::Replace(role) });
+    }
+
+    /// Replaces the font ids of `ids` (earlier id to new id) in the fonts and the faces.
+    pub fn replace_fonts(&mut self, ids: &BTreeMap<String, String>) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut seen = HashSet::new();
+        let fonts = std::mem::take(&mut self.fonts);
+        for mut font in fonts {
+            if let Some(id) = ids.get(&font.id) {
+                font.id = id.clone();
+            }
+            if seen.insert(font.id.clone()) {
+                self.fonts.push(font);
+            }
+        }
+        for role in &mut self.roles {
+            for face in &mut role.faces {
+                if let Some(id) = ids.get(&face.font) {
+                    face.font = id.clone();
+                }
+            }
+        }
+    }
+
+    /// The SHA-256 of what applying the configuration changes: the fonts the roles use (by id,
+    /// face and family name, not where their files are), the roles, the rules and the options.
+    /// Fonts no role uses are left out, so that importing a font changes nothing here.
+    pub fn digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let used: HashSet<&str> = self.roles.iter().flat_map(|role| role.faces.iter().map(|face| face.font.as_str())).collect();
+        let mut essence = self.clone();
+        essence.fonts =
+            self.fonts.iter().filter(|font| used.contains(font.id.as_str())).map(|font| FontEntry { source: FontSource::file(""), ..font.clone() }).collect();
+        essence.fonts.sort_by(|a, b| a.id.cmp(&b.id));
+        let bytes = serde_json::to_vec(&essence).unwrap_or_default();
+        Sha256::digest(&bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+}
+
+impl Config {
+    /// The family names earlier versions wrote into the fonts of the roles sans, serif and mono
+    /// when the user named none. The engine now names each copy after the family it replaces,
+    /// which a fixed name would prevent, so these are dropped (`Config::name_fonts`).
+    pub const FORMER_DEFAULT_NAMES: [&'static str; 3] = ["Roboto", "Noto Serif", "Droid Sans Mono"];
+
+    /// Makes `fonts` list every font of `library`: new fonts are added, fonts the library no
+    /// longer has are dropped, and fonts that moved get their new source.
+    pub fn synchronize(&mut self, library: &[crate::LibraryFont]) {
+        let known: std::collections::HashMap<&str, &FontEntry> = self.fonts.iter().map(|font| (font.id.as_str(), font)).collect();
+        let fonts = library
+            .iter()
+            .map(|font| match known.get(font.id.as_str()) {
+                Some(entry) => FontEntry { source: font.source.clone(), ..(*entry).clone() },
+                None => FontEntry { id: font.id.clone(), source: font.source.clone(), index: 0, rename: None },
+            })
+            .collect();
+        self.fonts = fonts;
+    }
+
+    /// Points the fonts at where `library` has them now (an update of the application moves the
+    /// bundled fonts). A font the library no longer has keeps its entry: the engine installed a
+    /// copy of it, which it finds by id without opening the source.
+    pub fn relocate(&mut self, library: &[crate::LibraryFont]) {
+        for entry in &mut self.fonts {
+            if let Some(font) = library.iter().find(|font| font.id == entry.id) {
+                entry.source = font.source.clone();
+            }
+        }
+    }
+
+    /// Gives every font the family name the user wrote in `names`. A name the configuration has
+    /// otherwise stays, unless it is one of `FORMER_DEFAULT_NAMES`.
+    pub fn name_fonts(&mut self, names: &BTreeMap<String, String>) {
+        for entry in &mut self.fonts {
+            entry.rename = names.get(&entry.id).cloned().or_else(|| entry.rename.take().filter(|name| !Config::FORMER_DEFAULT_NAMES.contains(&name.as_str())));
+        }
+    }
+}

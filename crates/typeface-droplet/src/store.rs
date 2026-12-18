@@ -130,6 +130,19 @@ impl FontStore {
         Ok(file)
     }
 
+    /// Takes the exclusive lock of the store if no other engine process holds it; `None` when
+    /// one does.
+    pub fn try_lock(&self) -> Result<Option<File>, DropletError> {
+        let path = self.lock_path();
+        let file =
+            OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(&path).map_err(|error| DropletError::io_at("open", &path, error))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => Err(DropletError::io_at("lock", &path, error)),
+        }
+    }
+
     /// Creates the directories of the store, accessible to root only.
     pub fn prepare(&self) -> Result<(), DropletError> {
         for directory in [self.root.clone(), self.fonts_directory(), self.documents_directory()] {
@@ -205,6 +218,10 @@ impl FontStore {
         }
         let directory = target.parent().unwrap_or(&self.root);
         fs::create_dir_all(directory).map_err(|error| DropletError::io_at("create", directory, error))?;
+        // A directory of an executable root runs: never writable by others, whatever the umask
+        // of the caller (0 under some root shells) made it, now or in an earlier version.
+        fs::set_permissions(directory, fs::Permissions::from_mode(FontStore::DIRECTORY_MODE))
+            .map_err(|error| DropletError::io_at("set the mode of", directory, error))?;
         let temporary = target.with_extension("tmp");
         fs::copy(&source, &temporary).map_err(|error| DropletError::io_at("copy the engine to", &temporary, error))?;
         fs::set_permissions(&temporary, fs::Permissions::from_mode(FontStore::EXECUTABLE_MODE))

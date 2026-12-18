@@ -43,7 +43,7 @@ import androidx.compose.ui.unit.sp
 import dev.nercone.typefacedroplet.R
 import dev.nercone.typefacedroplet.config.Category
 import dev.nercone.typefacedroplet.config.Selection
-import dev.nercone.typefacedroplet.config.Settings
+import dev.nercone.typefacedroplet.engine.EngineSettings
 import dev.nercone.typefacedroplet.config.Slot
 import dev.nercone.typefacedroplet.engine.Config
 import dev.nercone.typefacedroplet.engine.FaceStyle
@@ -62,7 +62,7 @@ object FontsScreen {
         val settings = data.settings
         var picking by rememberSaveable(stateSaver = SLOT_SAVER) { mutableStateOf<Slot?>(null) }
         var details by rememberSaveable { mutableStateOf<String?>(null) }
-        val selection = config?.let { Selection.of(it, fonts) } ?: Selection()
+        val selection = data.selection
         val available = { category: Category -> config != null && (!settings.customized || config.role(category.role) != null) }
         Widgets.Screen(columnsWidth = 1100.dp, spacing = 12.dp, bottom = Widgets.FLOATING_BUTTON_ROOM) { width ->
             notices(data, model)
@@ -115,7 +115,7 @@ object FontsScreen {
     @Composable
     fun CategoryCard(category: Category, selection: Selection, fonts: List<LibraryFont>, available: Boolean, model: AppViewModel, onPick: (Slot) -> Unit) {
         val upright = fonts.firstOrNull { it.id == selection.font(Slot(category, FaceStyle.NORMAL)) }
-        val family = Previews.family(model.droplet.library, upright, italic = false)
+        val family = Previews.family(model.droplet.previews, upright, italic = false)
         Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surface) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(Labels.category(category), style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(horizontal = 4.dp))
@@ -155,7 +155,7 @@ object FontsScreen {
     @OptIn(ExperimentalMaterial3ExpressiveApi::class)
     @Composable
     fun LibraryItem(index: Int, count: Int, font: LibraryFont, model: AppViewModel, onClick: () -> Unit) {
-        val family = Previews.family(model.droplet.library, font)
+        val family = Previews.family(model.droplet.previews, font)
         SegmentedListItem(
             onClick = onClick,
             shapes = ListItemDefaults.segmentedShapes(index, count),
@@ -202,7 +202,7 @@ object FontsScreen {
                     ) { Text(stringResource(R.string.font_none)) }
                 }
                 itemsIndexed(ordered, key = { _, font -> font.id }) { index, font ->
-                    val family = Previews.family(model.droplet.library, font)
+                    val family = Previews.family(model.droplet.previews, font)
                     SegmentedListItem(
                         selected = font.id == selected,
                         onClick = {
@@ -233,8 +233,8 @@ object FontsScreen {
     /** Everything about one font: preview, facts, the family name written into it, removal. */
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
-    fun Details(font: LibraryFont, config: Config?, settings: Settings.Values, model: AppViewModel, onDismiss: () -> Unit) {
-        val family = Previews.family(model.droplet.library, font)
+    fun Details(font: LibraryFont, config: Config?, settings: EngineSettings, model: AppViewModel, onDismiss: () -> Unit) {
+        val family = Previews.family(model.droplet.previews, font)
         val roles = config?.roles.orEmpty().filter { role -> role.faces.any { it.font == font.id } }.map { it.name }
         var confirm by rememberSaveable { mutableStateOf(false) }
         ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberBottomSheetState(SheetValue.Hidden, setOf(SheetValue.Hidden, SheetValue.Expanded))) {

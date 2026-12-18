@@ -155,8 +155,8 @@ object CustomizeScreen {
                 original = config.role(name),
                 existing = config.roles.map { it.name }.toSet() - name,
                 fonts = fonts,
-                onSave = { role -> model.customize { it.replaceRole(name, role) }; state.role = null },
-                onDelete = { model.customize { it.deleteRole(name) }; state.role = null },
+                onSave = { role -> model.setRole(name, role); state.role = null },
+                onDelete = { model.removeRole(name); state.role = null },
                 onDismiss = { state.role = null },
             )
         }
@@ -168,18 +168,18 @@ object CustomizeScreen {
                 original = original,
                 roles = config.roles.map { it.name },
                 onSave = { rule ->
-                    model.customize { current -> if (original == null) current.copy(rules = current.rules + rule) else current.replaceRule(original, rule) }
+                    model.saveRule(original, rule)
                     state.rule = null
                 },
                 onDelete = {
-                    if (original != null) model.customize { it.deleteRule(original) }
+                    if (original != null) model.removeRule(original)
                     state.rule = null
                 },
                 onDismiss = { state.rule = null },
             )
         }
         state.assign?.let { family ->
-            Assign(family, config, fonts, onAssign = { change -> model.customize(change); state.assign = null }, onDismiss = { state.assign = null })
+            Assign(family, config, fonts, onAssign = { role, font -> model.assign(family, role, font); state.assign = null }, onDismiss = { state.assign = null })
         }
     }
 
@@ -223,10 +223,10 @@ object CustomizeScreen {
                 supportingContent = { Text(Labels.action(rule.action)) },
                 trailingContent = {
                     Row {
-                        IconButton(onClick = { model.customize { it.moveRule(rule, -1) } }, enabled = index > 0) {
+                        IconButton(onClick = { model.moveRule(rule, -1) }, enabled = index > 0) {
                             Icon(Icons.Default.ArrowUpward, stringResource(R.string.move_up))
                         }
-                        IconButton(onClick = { model.customize { it.moveRule(rule, 1) } }, enabled = index < config.rules.lastIndex) {
+                        IconButton(onClick = { model.moveRule(rule, 1) }, enabled = index < config.rules.lastIndex) {
                             Icon(Icons.Default.ArrowDownward, stringResource(R.string.move_down))
                         }
                     }
@@ -263,7 +263,9 @@ object CustomizeScreen {
         val names = named.keys.sorted()
         itemsIndexed(names, key = { _, name -> "family:$name" }) { index, name ->
             val infos = named.getValue(name)
-            val rule = config.rules.firstOrNull { rule -> rule.match.matches(infos.first()) }
+            // The engine tells which rule matches, by its index in the rules as it read them;
+            // they are read again after every edit of the rules.
+            val rule = infos.first().rule?.let { config.rules.getOrNull(it) }
             Widgets.Item(
                 index = index,
                 count = names.size,
@@ -442,7 +444,7 @@ object CustomizeScreen {
      * family. The new rule matches the family name exactly and goes first, so it wins.
      */
     @Composable
-    fun Assign(family: String, config: Config, fonts: List<LibraryFont>, onAssign: ((Config) -> Config) -> Unit, onDismiss: () -> Unit) {
+    fun Assign(family: String, config: Config, fonts: List<LibraryFont>, onAssign: (role: String?, font: String?) -> Unit, onDismiss: () -> Unit) {
         var role by rememberSaveable { mutableStateOf<String?>(null) }
         var fontId by rememberSaveable { mutableStateOf<String?>(null) }
         val font = fonts.firstOrNull { it.id == fontId }
@@ -466,18 +468,7 @@ object CustomizeScreen {
                 TextButton(enabled = role != null || font != null, onClick = {
                     val chosenRole = role
                     val chosenFont = font
-                    onAssign { current ->
-                        val rule = { name: String -> Rule(Matcher.Family(family), Action.Replace(name)) }
-                        val rules = current.rules.filterNot { it.match == Matcher.Family(family) }
-                        when {
-                            chosenRole != null -> current.copy(rules = listOf(rule(chosenRole)) + rules)
-                            chosenFont != null -> {
-                                val name = current.uniqueRoleName(family)
-                                current.copy(roles = current.roles + Role(name, listOf(Face(chosenFont.id))), rules = listOf(rule(name)) + rules)
-                            }
-                            else -> current
-                        }
-                    }
+                    onAssign(chosenRole, chosenFont?.id)
                 }) { Text(stringResource(R.string.assign)) }
             },
             dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },

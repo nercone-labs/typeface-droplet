@@ -28,6 +28,27 @@ fn hook_scripts_run_the_store_copy_of_the_engine_with_quoted_arguments() {
     assert!(script.ends_with('\n'));
 }
 
+/// While the engine keeps a store without the hook, the cleanup script restores the device once
+/// the application is uninstalled: it runs `cleanup` in the background, from `service.d`, under a
+/// name of its own, so that it is never taken for the hook.
+#[test]
+fn the_cleanup_script_runs_cleanup_in_the_background_beside_the_service_scripts() {
+    let store = FontStore::new("/data/adb/typeface-droplet", None);
+    let script = BootHook::cleanup_script(&store, "dev.nercone.typefacedroplet").unwrap();
+    let lines: Vec<&str> = script.lines().collect();
+    assert_eq!(lines[0], "#!/system/bin/sh");
+    assert!(lines[1..lines.len() - 1].iter().all(|line| line.starts_with('#')), "only comments precede the command");
+    assert_eq!(
+        *lines.last().unwrap(),
+        "'/data/adb/typeface-droplet/bin/typeface-droplet' cleanup --package 'dev.nercone.typefacedroplet' --store '/data/adb/typeface-droplet' </dev/null >/dev/null 2>&1 &"
+    );
+    assert_eq!(lines[lines.len() - 2], format!("# Engine version {}.", env!("CARGO_PKG_VERSION")), "a script of another version is replaced");
+    assert!(BootHook::cleanup_script(&store, "a;reboot").is_err());
+    assert_eq!(BootHook::cleanup_candidates(), [PathBuf::from("/data/adb/service.d/typeface-droplet-cleanup.sh")]);
+    assert!(BootHook::candidates().contains(&PathBuf::from("/data/adb/service.d/typeface-droplet-cleanup.sh")), "removing the hook removes it");
+    assert!(!BootHook::service_candidates().contains(&PathBuf::from("/data/adb/service.d/typeface-droplet-cleanup.sh")), "it is not the hook");
+}
+
 #[test]
 fn hook_scripts_refuse_anything_but_package_names() {
     let store = FontStore::new("/data/adb/typeface-droplet", None);
@@ -41,8 +62,17 @@ fn hooks_run_before_zygote_and_after_the_modules_of_overlay_root_managers() {
     assert_eq!(RootManager::Magisk.hook_directory(), Path::new("/data/adb/post-fs-data.d"));
     assert_eq!(RootManager::KernelSU.hook_directory(), Path::new("/data/adb/post-mount.d"));
     assert_eq!(RootManager::APatch.hook_directory(), Path::new("/data/adb/post-mount.d"));
-    let candidates = BootHook::candidates();
-    assert_eq!(candidates, [PathBuf::from("/data/adb/post-fs-data.d/typeface-droplet.sh"), PathBuf::from("/data/adb/post-mount.d/typeface-droplet.sh")]);
+    assert_eq!(
+        BootHook::early_candidates(),
+        [PathBuf::from("/data/adb/post-fs-data.d/typeface-droplet.sh"), PathBuf::from("/data/adb/post-mount.d/typeface-droplet.sh")]
+    );
+    // The service stage runs after the boot of every root manager, from one shared directory.
+    assert_eq!(BootHook::service_candidates(), [PathBuf::from("/data/adb/service.d/typeface-droplet.sh")]);
+    // Removing the hook removes the cleanup script too.
+    let mut every = BootHook::early_candidates();
+    every.extend(BootHook::service_candidates());
+    every.extend(BootHook::cleanup_candidates());
+    assert_eq!(BootHook::candidates(), every);
 }
 
 #[test]
@@ -114,10 +144,15 @@ fn reports_name_root_managers_and_reload_outcomes_in_camel_case() {
         .map(|outcome| serde_json::to_string(outcome).unwrap())
         .collect();
     assert_eq!(outcomes, ["\"served\"", "\"ignored\"", "\"unchanged\"", "\"atStart\""]);
-    let hook = BootHook { managers: vec![RootManager::Magisk], scripts: vec![PathBuf::from("/data/adb/post-fs-data.d/typeface-droplet.sh")] };
+    let hook = BootHook {
+        managers: vec![RootManager::Magisk],
+        scripts: vec![PathBuf::from("/data/adb/post-fs-data.d/typeface-droplet.sh")],
+        service: Some(42),
+        cleanup: false,
+    };
     assert_eq!(
         serde_json::to_value(&hook).unwrap(),
-        serde_json::json!({ "managers": ["magisk"], "scripts": ["/data/adb/post-fs-data.d/typeface-droplet.sh"] })
+        serde_json::json!({ "managers": ["magisk"], "scripts": ["/data/adb/post-fs-data.d/typeface-droplet.sh"], "service": 42, "cleanup": false })
     );
 }
 

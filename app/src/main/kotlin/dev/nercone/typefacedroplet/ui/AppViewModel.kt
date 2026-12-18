@@ -7,13 +7,22 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.nercone.typefacedroplet.Droplet
 import dev.nercone.typefacedroplet.DropletApplication
+import dev.nercone.typefacedroplet.config.Selection
 import dev.nercone.typefacedroplet.config.Settings
 import dev.nercone.typefacedroplet.config.Slot
+import dev.nercone.typefacedroplet.engine.AppliedReport
 import dev.nercone.typefacedroplet.engine.Config
 import dev.nercone.typefacedroplet.engine.EngineException
+import dev.nercone.typefacedroplet.engine.EngineResult
+import dev.nercone.typefacedroplet.engine.EngineSettings
 import dev.nercone.typefacedroplet.engine.FamilyInfo
+import dev.nercone.typefacedroplet.engine.ImportReport
 import dev.nercone.typefacedroplet.engine.LogLine
+import dev.nercone.typefacedroplet.engine.Role
+import dev.nercone.typefacedroplet.engine.Rule
 import dev.nercone.typefacedroplet.engine.StatusReport
+import dev.nercone.typefacedroplet.engine.VersionReport
+import dev.nercone.typefacedroplet.engine.WorkspaceReport
 import dev.nercone.typefacedroplet.library.LibraryFont
 import dev.nercone.typefacedroplet.privilege.PrivilegeChoice
 import dev.nercone.typefacedroplet.privilege.PrivilegeSelection
@@ -32,14 +41,17 @@ import kotlinx.coroutines.withContext
  * An operation the user started, shown while it runs. Only one operation on the system runs at a
  * time; imports run beside them (`UiState.imports`), as they change nothing on the system.
  */
-enum class Operation { PREPARING, CHECKING, APPLYING, REVERTING, RESTARTING, IMPORTING, CONFIGURING_BOOT }
+enum class Operation { PREPARING, CHECKING, APPLYING, REVERTING, RESTARTING, IMPORTING, CONFIGURING_BOOT, UNINSTALLING }
 
 /** What the user is told about the last operation. */
 sealed interface Outcome {
-    data class Applied(val applied: Droplet.Applied) : Outcome
+    data class Applied(val applied: AppliedReport) : Outcome
     data object Reverted : Outcome
     data object Restarting : Outcome
-    data class Imported(val imported: Droplet.Imported) : Outcome
+    data class Imported(val imported: ImportReport) : Outcome
+
+    /** The engine restored the device and removed its files; the system uninstaller is shown next. */
+    data object Uninstalled : Outcome
 
     /** The stored configuration could not be read; it was kept as `name`, and the recommended one is in use. */
     data class ConfigSetAside(val name: String) : Outcome
@@ -61,14 +73,14 @@ sealed interface Outcome {
 data class Families(val list: List<FamilyInfo>? = null, val loading: Boolean = false, val error: String? = null)
 
 data class UiState(
-    /** Whether the library and the configuration were loaded (or failed to load, which `preparationError` tells). */
+    /** Whether the configuration was read (or failed to be, which `statusError` tells). */
     val ready: Boolean = false,
-    /** Why the library or the configuration could not be loaded last; **Check again** tries again. */
-    val preparationError: Outcome.Failed? = null,
     val operation: Operation? = null,
     val privilege: PrivilegeSelection? = null,
     val status: StatusReport? = null,
-    /** Why the state of the system could not be read last, while a privilege is available. */
+    /** The engine, as it reports its version. */
+    val engine: VersionReport? = null,
+    /** Why the state could not be read last, while a privilege is available. */
     val statusError: Outcome.Failed? = null,
     val outcome: Outcome? = null,
     val log: List<LogLine> = emptyList(),
@@ -87,30 +99,30 @@ data class UiState(
 
 /**
  * What every screen shows: the state of the operations and of the system, the configuration,
- * the library and the settings, read together so that a screen never mixes two moments.
+ * the library and the settings as the engine reported them last, and the preferences of the
+ * application, read together so that a screen never mixes two moments.
  */
-data class ScreenData(val state: UiState, val config: Config?, val fonts: List<LibraryFont>, val settings: Settings.Values) {
+data class ScreenData(val state: UiState, val workspace: WorkspaceReport?, val app: Settings.Values) {
+    val config: Config? get() = workspace?.config
+    val fonts: List<LibraryFont> get() = workspace?.fonts.orEmpty()
+    val settings: EngineSettings get() = workspace?.settings ?: EngineSettings()
+    val selection: Selection by lazy { Selection.of(workspace?.selection.orEmpty()) }
+
     /**
      * Whether the configuration changed since it was last applied, while it is applied: the
-     * screens then offer to apply it again. Unknown (no digest from an earlier version) is not a
-     * change.
+     * screens then offer to apply it again. The engine compares (`WorkspaceReport.pending`).
      */
-    val pending: Boolean by lazy {
-        val applied = settings.appliedDigest
-        settings.applied && applied != null && state.status?.applied == true && config != null && config.digest() != applied
-    }
+    val pending: Boolean get() = workspace?.pending == true && state.status?.applied == true
 }
 
 class AppViewModel(application: Application) : AndroidViewModel(application) {
     val droplet: Droplet = (application as DropletApplication).droplet
-    val fonts: StateFlow<List<LibraryFont>> = droplet.library.fonts
-    val config: StateFlow<Config?> = droplet.configs.config
+    val workspace: StateFlow<WorkspaceReport?> = droplet.workspace
     val settings: StateFlow<Settings.Values> = droplet.settings.values
     val state = MutableStateFlow(UiState())
 
     init {
         run(Operation.PREPARING) {
-            prepare()
             // Shizuku sends its binder once this application comes to the foreground; choosing
             // before it arrives would pass it over for su without asking for its permission.
             if (droplet.awaitsShizuku()) droplet.shizuku.awaitBinder(SHIZUKU_BINDER_TIMEOUT_MILLIS)
@@ -119,38 +131,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * Loads the library and the configuration. A failure is told as the outcome instead of
-     * stopping the reading of the system that follows, and the screens leave "getting ready" in
-     * any case: they must not wait for something that will not come. Checking again retries it.
-     */
-    suspend fun prepare() {
-        try {
-            droplet.initialize()
-            val setAside = droplet.configs.takeSetAside()
-            state.update {
-                // A failure told before is over; a configuration moved aside is told once.
-                val outcome = when {
-                    setAside != null && (it.outcome == null || it.outcome == it.preparationError) -> Outcome.ConfigSetAside(setAside.name)
-                    it.outcome == it.preparationError -> null
-                    else -> it.outcome
-                }
-                it.copy(preparationError = null, outcome = outcome)
-            }
-        } catch (error: CancellationException) {
-            throw error
-        } catch (error: Exception) {
-            val failure = Outcome.Failed.of(error)
-            state.update { it.copy(preparationError = failure, outcome = failure, log = failure.log) }
-        } finally {
-            state.update { it.copy(ready = true) }
-        }
-    }
-
-    /**
      * Runs `block` as `operation`, unless another operation runs. A failure becomes the outcome,
-     * with the engine log of the attempt, and the state of the system is read again: an operation
-     * that failed half-way may have changed it, and the screens must not show the state from
-     * before.
+     * with the engine log of the attempt, and the state is read again: an operation that failed
+     * half-way may have changed it, and the screens must not show the state from before.
      */
     fun run(operation: Operation, block: suspend () -> Unit) {
         if (state.value.operation != null && operation != Operation.PREPARING) return
@@ -179,13 +162,22 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * Reads the privilege and the system. With `interactive`, a missing permission is asked for
-     * while the user is here; after an operation, no dialog is shown. A failure to read the
-     * system is kept apart from the outcome of the operation, which stays as it was, except for
-     * a restricted root, which the frame explains with a dialog of its own. The engine log of the
-     * failed reading becomes the log, so that the user can read why.
+     * Reads the privilege, then the engine, the system and the configuration with it. With
+     * `interactive`, a missing permission is asked for while the user is here; after an
+     * operation, no dialog is shown. A failure to read is kept apart from the outcome of the
+     * operation, which stays as it was, except for a restricted root, which the frame explains
+     * with a dialog of its own. The engine log of the failed reading becomes the log. The screens
+     * leave "getting ready" in any case: they must not wait for something that will not come.
      */
     suspend fun check(interactive: Boolean = false) {
+        try {
+            read(interactive)
+        } finally {
+            state.update { it.copy(ready = true) }
+        }
+    }
+
+    private suspend fun read(interactive: Boolean) {
         val selection = try {
             droplet.selectPrivilege(interactive)
         } catch (error: CancellationException) {
@@ -200,11 +192,23 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val privilege = selection.privilege
         if (privilege == null) {
             state.update { it.copy(status = null, statusError = null) }
+            readVersion()
             return
         }
         try {
-            val status = droplet.status(privilege)
-            state.update { it.copy(status = status.value, statusError = null) }
+            val result = droplet.state(privilege).value
+            val setAside = result.workspace.setAside
+            state.update {
+                it.copy(
+                    status = result.status,
+                    engine = result.engine,
+                    statusError = null,
+                    // A configuration moved aside is told once, unless something else is told.
+                    outcome = if (setAside != null && it.outcome == null) Outcome.ConfigSetAside(setAside.substringAfterLast('/')) else it.outcome,
+                )
+            }
+            // The families follow the rules of the configuration, which the reading may have changed.
+            if (state.value.families.list != null) refreshFamilies()
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
@@ -217,14 +221,25 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     log = (error as? EngineException)?.log ?: it.log,
                 )
             }
+            readVersion()
         }
     }
 
-    /** Loads what failed to load, and reads the privilege and the system again. */
-    fun recheck() = run(Operation.CHECKING) {
-        prepare()
-        check(interactive = true)
+    /** The version of the engine, which needs no privilege, for the screens that tell it. */
+    private suspend fun readVersion() {
+        if (state.value.engine != null) return
+        try {
+            val version = droplet.version().value
+            state.update { it.copy(engine = version) }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            // Told as unknown.
+        }
     }
+
+    /** Reads the privilege and the system again. */
+    fun recheck() = run(Operation.CHECKING) { check(interactive = true) }
 
     fun grantShizuku() = run(Operation.CHECKING) {
         droplet.settings.update { it.copy(permissionDeclined = false) }
@@ -239,8 +254,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun apply() = run(Operation.APPLYING) {
-        val applied = droplet.apply(boot = false)
-        finish(Outcome.Applied(applied), applied.log)
+        val applied = droplet.apply()
+        finish(Outcome.Applied(applied.value), applied.log)
     }
 
     fun revert() = run(Operation.REVERTING) {
@@ -255,6 +270,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
+     * Restores the device and removes what the engine keeps, then `onDone` shows the system
+     * uninstaller. Should the user keep the application after all, it starts over as at its
+     * first start.
+     */
+    fun uninstall(onDone: () -> Unit) = run(Operation.UNINSTALLING) {
+        val result = droplet.uninstall()
+        state.update { it.copy(outcome = Outcome.Uninstalled, log = result.log, status = null, families = Families()) }
+        onDone()
+    }
+
+    /**
      * Reads the font families of the system once, for the families of the customization. It
      * runs apart from the operations (it changes nothing and needs no exclusive access), so that
      * an operation running when the families are first needed does not keep them from loading.
@@ -262,25 +288,35 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
      */
     fun loadFamilies() {
         val current = state.value
-        val privilege = current.privilege?.privilege ?: return
+        if (current.privilege?.privilege == null) return
         if (current.families.list != null || current.families.loading || current.families.error != null) return
         state.update { it.copy(families = Families(loading = true)) }
-        viewModelScope.launch {
-            try {
-                val result = droplet.families(privilege)
-                state.update { it.copy(families = Families(list = result.value)) }
-            } catch (error: CancellationException) {
-                state.update { it.copy(families = Families()) }
-                throw error
-            } catch (error: Exception) {
-                state.update { it.copy(families = Families(error = Outcome.Failed.of(error).text)) }
-            }
-        }
+        viewModelScope.launch { readFamilies() }
     }
 
     fun retryFamilies() {
         state.update { it.copy(families = Families()) }
         loadFamilies()
+    }
+
+    /** Reads the families again, keeping the ones shown until then: which rule matches each follows the rules. */
+    private fun refreshFamilies() {
+        if (state.value.families.loading) return
+        state.update { it.copy(families = it.families.copy(loading = true)) }
+        viewModelScope.launch { readFamilies() }
+    }
+
+    private suspend fun readFamilies() {
+        try {
+            val privilege = state.value.privilege?.privilege ?: throw IllegalStateException("no privilege")
+            val result = droplet.families(privilege)
+            state.update { it.copy(families = Families(list = result.value)) }
+        } catch (error: CancellationException) {
+            state.update { it.copy(families = it.families.copy(loading = false)) }
+            throw error
+        } catch (error: Exception) {
+            state.update { it.copy(families = Families(error = Outcome.Failed.of(error).text)) }
+        }
     }
 
     /** The name the provider gives `uri`, or its last path segment. A provider may be slow, so it is asked off the main thread. */
@@ -312,11 +348,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Edits that touch no system state run at once, independently of operations; a failure becomes the outcome. */
-    fun edit(block: suspend () -> Unit) {
+    /**
+     * Runs an edit of the configuration, the library or the settings, which touches no system
+     * state, at once and independently of operations; a failure becomes the outcome. Edits of
+     * the rules change which rule matches each family, so the families are read again then.
+     */
+    fun edit(rules: Boolean = false, block: suspend () -> Unit) {
         viewModelScope.launch {
             try {
                 block()
+                if (rules && state.value.families.list != null) refreshFamilies()
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -331,7 +372,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         state.update { it.copy(outcome = failure, log = failure.log) }
     }
 
-    fun removeFont(id: String) = edit { droplet.removeFont(id) }
+    fun removeFont(id: String) = edit(rules = true) { droplet.removeFont(id) }
 
     /** The pending change of a font name: names are typed a character at a time. */
     private var renaming: Job? = null
@@ -350,13 +391,32 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun select(slot: Slot, font: String?) = edit { droplet.select(slot, font) }
+    fun select(slot: Slot, font: String?) = edit(rules = true) { droplet.select(slot, font) }
 
-    fun customize(transform: (Config) -> Config) = edit { droplet.customize(transform) }
+    fun setRole(name: String, role: Role) = edit(rules = true) { droplet.workspaceEdit { droplet.engine.setRole(it, name, role) } }
 
-    fun configure(transform: (Config) -> Config) = edit { droplet.configure(transform) }
+    fun removeRole(name: String) = edit(rules = true) { droplet.workspaceEdit { droplet.engine.removeRole(it, name) } }
 
-    fun reset() = edit { droplet.reset() }
+    /** Adds `rule`, or puts it in the place of `original`. */
+    fun saveRule(original: Rule?, rule: Rule) = edit(rules = true) {
+        droplet.workspaceEdit { if (original == null) droplet.engine.addRule(it, rule) else droplet.engine.replaceRule(it, original, rule) }
+    }
+
+    fun removeRule(rule: Rule) = edit(rules = true) { droplet.workspaceEdit { droplet.engine.removeRule(it, rule) } }
+
+    fun moveRule(rule: Rule, offset: Int) = edit(rules = true) { droplet.workspaceEdit { droplet.engine.moveRule(it, rule, offset) } }
+
+    fun assign(family: String, role: String?, font: String?) = edit(rules = true) { droplet.workspaceEdit { droplet.engine.assign(it, family, role, font) } }
+
+    fun setComponent(component: String, enabled: Boolean) = edit { droplet.workspaceEdit { droplet.engine.setComponent(it, component, enabled) } }
+
+    fun setRestart(target: String, enabled: Boolean) = edit { droplet.workspaceEdit { droplet.engine.setRestart(it, target, enabled) } }
+
+    fun setGuard(seconds: Int) = edit { droplet.workspaceEdit { droplet.engine.setGuard(it, seconds) } }
+
+    fun setUnknownVersions(allowed: Boolean) = edit { droplet.workspaceEdit { droplet.engine.setUnknownVersions(it, allowed) } }
+
+    fun reset() = edit(rules = true) { droplet.reset() }
 
     /** Changes the privilege choice and reads the system with it; refused while an operation runs, which would keep the old reading. */
     fun setPrivilegeChoice(choice: PrivilegeChoice) {
@@ -366,11 +426,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setBootHook(enabled: Boolean) = run(Operation.CONFIGURING_BOOT) {
-        val result = droplet.setBootHook(enabled)
+        val result: EngineResult<*> = droplet.setBootHook(enabled)
         finish(null, result.log)
     }
 
-    fun setApplyAfterBoot(enabled: Boolean) = droplet.settings.update { it.copy(applyAfterBoot = enabled) }
+    fun setApplyAfterBoot(enabled: Boolean) = edit { droplet.setApplyAfterBoot(enabled) }
 
     fun setNotificationsAsked() = droplet.settings.update { it.copy(notificationsAsked = true) }
 

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use fontxml::{Document, Element, Family};
 use serde::Serialize;
 
-use crate::{BootHook, ComponentRecord, DocumentKind, DropletError, GenerationReport, GuardState, InstalledFont, SystemDocument};
+use crate::{BootHook, ComponentRecord, DocumentKind, DropletError, GenerationReport, Generator, GuardState, InstalledFont, Rule, SystemDocument};
 
 /// When a configuration is applied, which decides what the engine does around the mounts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +70,20 @@ pub enum BootReport {
     Uninstalled { cleanup: u32 },
 }
 
+/// The outcome of `Engine::after_boot`.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase", tag = "outcome")]
+pub enum AfterBootReport {
+    /// The configuration applied last was applied again.
+    Applied { report: ApplyReport },
+    /// The configuration is shown already (the early script applied it).
+    AlreadyApplied,
+    /// Nothing was applied, or it was restored since.
+    NothingSaved,
+    /// The user turned applying after a boot off.
+    Disabled,
+}
+
 /// One family of a system document, as listed for user interfaces.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -83,16 +97,24 @@ pub struct FamilyInfo {
     pub files: Vec<String>,
     /// For an alias: the family it refers to.
     pub to: Option<String>,
+    /// The index of the first rule of the configuration that matches the family, as the
+    /// generator matches it (`Generator::matches`), if one does.
+    pub rule: Option<usize>,
 }
 
 impl FamilyInfo {
-    /// The families, family lists and aliases of `documents`, in document order.
-    pub fn list(documents: Vec<SystemDocument>) -> Result<Vec<FamilyInfo>, DropletError> {
+    /// The families, family lists and aliases of `documents`, in document order, each with the
+    /// first of `rules` that matches it.
+    pub fn list(documents: Vec<SystemDocument>, rules: &[Rule]) -> Result<Vec<FamilyInfo>, DropletError> {
         let mut families = Vec::new();
         for original in documents {
             let kind = original.kind;
             let document = Document::parse(original.text).map_err(|source| DropletError::Document { path: kind.path().to_path_buf(), source })?;
-            families.extend(document.items.iter().filter_map(|item| FamilyInfo::of(kind, &item.element)));
+            families.extend(document.items.iter().filter_map(|item| {
+                let mut info = FamilyInfo::of(kind, &item.element)?;
+                info.rule = rules.iter().position(|rule| Generator::matches(rule, &item.element));
+                Some(info)
+            }));
         }
         Ok(families)
     }
@@ -116,6 +138,7 @@ impl FamilyInfo {
             variant,
             files: element.fonts().iter().map(|font| font.file.clone()).collect(),
             to,
+            rule: None,
         })
     }
 }

@@ -120,28 +120,4 @@ class EngineModelsTest {
         assertFalse(Config.isComponent("a.b"))
         assertFalse(Config.isComponent("a.b/"))
     }
-
-    @Test
-    fun roleOperationsKeepRulesConsistent() {
-        val config = Config(
-            roles = listOf(Role("sans", listOf(Face("a"))), Role("mono", listOf(Face("b")))),
-            rules = listOf(
-                Rule(Matcher.Family("sans-serif"), Action.Replace("sans")),
-                Rule(Matcher.Language("ja"), Action.Prepend(listOf(FallbackEntry("sans"), FallbackEntry("mono", "monospace")))),
-                Rule(Matcher.Family("monospace"), Action.Replace("mono")),
-            ),
-        )
-        val renamed = config.replaceRole("sans", Role("gothic", listOf(Face("c"))))
-        assertEquals(listOf("gothic", "mono"), renamed.roles.map { it.name })
-        assertEquals(Action.Replace("gothic"), renamed.rules[0].action)
-        assertEquals(listOf("gothic", "mono"), renamed.rules[1].action.roles)
-        val deleted = config.deleteRole("mono")
-        assertEquals(listOf("sans"), deleted.roles.map { it.name })
-        assertEquals("a rule left without a role is removed, a prepend keeps its other entries", 2, deleted.rules.size)
-        assertEquals(listOf("sans"), deleted.rules[1].action.roles)
-        assertEquals(2, config.rulesUsing("sans").size)
-        assertEquals("sans (2)", config.uniqueRoleName("sans"))
-        assertEquals("serif", config.uniqueRoleName("serif"))
-        assertEquals(config.copy(roles = config.roles + Role("new", listOf(Face("d")))), config.replaceRole("new", Role("new", listOf(Face("d")))))
-    }
 }

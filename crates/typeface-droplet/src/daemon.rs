@@ -14,7 +14,18 @@ impl Daemon {
     /// Starts the engine with `arguments` and returns its process ID.
     pub fn spawn(arguments: &[String]) -> Result<u32, DropletError> {
         let executable = std::env::current_exe().map_err(|error| DropletError::io("find the engine executable", error))?;
+        Daemon::spawn_from(&executable, arguments)
+    }
+
+    /// Starts `executable` (a copy of the engine) with `arguments` and returns its process ID.
+    pub fn spawn_from(executable: &std::path::Path, arguments: &[String]) -> Result<u32, DropletError> {
         let mut command = Command::new(executable);
+        command.current_dir("/");
+        // The daemon outlives its caller, and may outlive the application: a temporary directory
+        // the caller was given (the application's cache, through `su`) disappears with the
+        // application, and every system command would then fail. Without `TMPDIR` the daemon
+        // uses the temporary directory of the system (`std::env::temp_dir`).
+        command.env_remove("TMPDIR");
         command.args(arguments).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         Daemon::detach(&mut command);
         let child = command.spawn().map_err(|error| DropletError::io(format!("start {}", arguments.first().map_or("the engine", String::as_str)), error))?;
@@ -26,10 +37,10 @@ impl Daemon {
     /// calls `setsid` itself, between `fork` and `exec`, when it is a member of the parent's group.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn detach(command: &mut Command) {
-        // SAFETY: the closure runs in the child between fork and exec; it only calls setsid,
-        // which is async-signal-safe, and reads errno.
+        // SAFETY: the closure runs in the child between fork and exec; it only makes the setsid
+        // system call, which is async-signal-safe, and allocates nothing.
         unsafe {
-            command.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+            command.pre_exec(|| rustix::process::setsid().map(|_| ()).map_err(std::io::Error::from));
         }
     }
 

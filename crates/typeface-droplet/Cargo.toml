@@ -17,10 +17,11 @@ sfnt.workspace = true
 fontxml.workspace = true
 mount.workspace = true
 android.workspace = true
+archive.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-lexopt.workspace = true
+clap.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 rustix.workspace = true
