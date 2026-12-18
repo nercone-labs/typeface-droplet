@@ -133,6 +133,13 @@ scripts and the directories it created, and deletes `/data/adb/typeface-droplet/
 asks whether to uninstall the app. From a shell, `typeface-droplet uninstall` does the same, without
 removing the app.
 
+Until the next reboot, one thing stays, in memory only: the system's font directories (such as
+`/system/fonts`) stay covered by a mount named `typeface-droplet`, which shows the original files
+and the fonts that were applied. The original fonts are in use again, so nothing new uses those
+fonts; they stay reachable because apps that are still running may load a font by its path later,
+and would fail to show text if it were gone. Nothing of it is written to storage, and a reboot
+removes it.
+
 If you uninstall the app another way while the boot hook is on, its process notices that the app
 is gone and does the same at once; if it is not running, the next boot does. Without the boot hook,
 the next boot does it all the same: while the engine keeps anything on the device (its directory

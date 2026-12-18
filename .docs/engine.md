@@ -172,6 +172,17 @@ lock of the store:
 5. The store is removed. The log stops writing to its file first, keeping its lines for the
    report: writing a line after the removal would create the store again.
 
+**The skeletons stay until the next boot.** `uninstall` detaches the generated documents but
+not the tmpfs skeletons over the font directories (`FontDirectory`, mount source
+`typeface-droplet`) or the fonts bound into them. Files are only ever added to a skeleton because
+processes load fonts lazily by path (see "Applying a configuration" and `skeleton.rs`), and a process the restarts did not
+reach may still hold a configuration that names an added font. Detaching the skeleton would make
+such a lookup fail; keeping it costs only memory (a tmpfs of empty placeholders) and keeps the
+bound fonts open after the store is removed. Nothing of it is persistent, and the next boot does
+not make it again, so the device is as before at the next boot. Detaching the skeletons at
+`uninstall` was set aside for that reason; the user's guide says that the mount stays until the
+next reboot.
+
 Removing the store before the components were enabled was set aside: a failure would then lose
 the only record of what to enable. The command is idempotent: a store that is already gone leaves
 only the boot scripts to remove.
