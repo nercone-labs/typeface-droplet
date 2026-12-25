@@ -84,8 +84,8 @@ applications of nercone-labs. `test.yml` runs on every push to `main` and every 
 build and unit tests (`:app:testDebugUnitTest :app:assembleRelease`), cargo-deny (RustSec
 advisories, licenses, wildcard requirements and sources, as `deny.toml` sets them), OSV-Scanner
 over `Cargo.lock` and `gradle/verification-metadata.xml`, and CodeQL (`test-codeql`, with the tests
-left out, which GitHub's default setup cannot do). A Build job prepares the toolchains and caches
-first; it makes the tests faster and does not gate them.
+left out, which GitHub's default setup cannot do). A Build job compiles the workspace and the
+application first, and the tests work on what it made.
 
 Gradle runs through the shared action `actions/gradle`, which runs it again (up to three times)
 when it failed only because a dependency repository could not be reached; why, and what was set
@@ -94,8 +94,8 @@ aside, is in nercone-dev/workflows' `.docs/design.md`.
 ## Releases
 
 `release.yml` runs for a tag `vMAJOR.MINOR.PATCH` that is pushed or a GitHub release that is
-published: it runs `test.yml`, writes the version into `Cargo.toml` and `app/build.gradle.kts`
-(`versionCode` is `MAJOR * 10000 + MINOR * 100 + PATCH`), builds the release APK, signs it and
-attaches it with `SHA256SUMS` to the release. The signing key comes from the secrets
+published: it writes the version into `Cargo.toml` and `app/build.gradle.kts`
+(`versionCode` is `MAJOR * 10000 + MINOR * 100 + PATCH`), builds the release APK, runs `test.yml` on
+that Build, signs the APK, commits the version and attaches the APK with `SHA256SUMS` to the release. The signing key comes from the secrets
 `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and
 `ANDROID_KEY_PASSWORD`. Without the keystore the release fails rather than publish an unsigned APK.
